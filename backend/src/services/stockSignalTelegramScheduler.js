@@ -285,12 +285,73 @@ function buildTelegramOptions(item) {
     };
 }
 
+// ── Relevance + admin de-dup (2026-11-28) ─────────────────────────────────────
+// Found 11-28: "High impact 98/100" NVDA/MSFT alerts were generic dividend articles that never
+// mention the company, and the admin chat got every story once per account (own copy + one cc
+// per other account receiving it).
+
+const NAME_STOPWORDS = new Set(['inc', 'corp', 'corporation', 'co', 'company', 'class', 'common', 'stock',
+    'ltd', 'plc', 'group', 'holdings', 'the', 'and', 'shares', 'ordinary', 'sa', 'nv', 'ag', 'se']);
+const NAME_ALIASES = { GOOGL: ['google'], GOOG: ['google'], META: ['facebook', 'instagram'], BRK: ['berkshire'],
+    'BRK.B': ['berkshire'], 'BRK.A': ['berkshire'] };
+
+/** First meaningful word of a company name: 'Nvidia Corp' → 'nvidia', 'JPMorgan Chase & Co.' → 'jpmorgan'. */
+function companyKeyword(name) {
+    const words = String(name || '').toLowerCase().replace(/[^a-z0-9\s.-]/g, ' ').split(/\s+/)
+        .map(w => w.replace(/^\.+|\.+$/g, ''))
+        .filter(w => w.length >= 3 && !NAME_STOPWORDS.has(w));
+    return words[0] || null;
+}
+
+/**
+ * Does the story actually mention the company? Ticker as a whole word ($NVDA / NVDA), the
+ * company's first name word, or a known alias. Unknown company name → true (fail open).
+ */
+function mentionsCompany(item, companyName) {
+    const sym = String(item.symbol || '').toUpperCase();
+    const text = `${item.title || ''} ${item.summary || ''}`;
+    if (!sym) return true;
+    const symRe = new RegExp(`(^|[^A-Za-z0-9])\\$?${sym.replace(/[.]/g, '\\.')}([^A-Za-z0-9]|$)`);
+    if (symRe.test(text)) return true;
+    const lower = text.toLowerCase();
+    const kw = companyKeyword(companyName);
+    if (kw && lower.includes(kw)) return true;
+    if ((NAME_ALIASES[sym] || []).some(a => lower.includes(a))) return true;
+    return !kw; // no usable name → don't block
+}
+
+async function _companyName(symbol) {
+    try {
+        const info = await require('./companyNameService').getCompanyInfo(symbol);
+        return info?.name || null;
+    } catch (_) { return null; }
+}
+
+let _adminUserId; // undefined = not looked up yet; null = no user owns the admin chat
+async function _getAdminUserId() {
+    if (_adminUserId !== undefined || !ADMIN_CHAT_ID) return _adminUserId || null;
+    try {
+        const r = await query(`SELECT id FROM users WHERE telegram_chat_id = $1 ORDER BY id LIMIT 1`, [ADMIN_CHAT_ID]);
+        _adminUserId = r.rows[0]?.id || null;
+    } catch (_) { return null; }
+    return _adminUserId;
+}
+
 async function sendItemToTelegram(user, item) {
     const message = buildTelegramMessage(item);
     const options = buildTelegramOptions(item);
     const sends = [sendTelegramMessage(user.telegram_chat_id, message, options)];
+    // Admin cc only if the admin chat has not already seen this story (its own copy or an
+    // earlier cc). The cc is recorded under the admin's user id, so the admin's own feed
+    // won't send it again either.
     if (ADMIN_CHAT_ID && ADMIN_CHAT_ID !== user.telegram_chat_id) {
-        sends.push(sendTelegramMessage(ADMIN_CHAT_ID, message, options).catch(() => {}));
+        const adminId = await _getAdminUserId();
+        const already = adminId ? await wasDelivered(adminId, item).catch(() => false) : false;
+        if (!already) {
+            sends.push(sendTelegramMessage(ADMIN_CHAT_ID, message, options)
+                .then(async () => { if (adminId) await recordDelivered(adminId, item).catch(() => {}); })
+                .catch(() => {}));
+        }
     }
     await Promise.all(sends);
     // Record after successful send — isolated so a DB error never causes a re-send
@@ -355,6 +416,11 @@ async function processUserSignals(userId, options = {}) {
         }
 
         if (item.type === 'news' && (!item.meta?.fresh || Number(item.meta?.qualityScore || 0) < 68)) {
+            skipped += 1;
+            continue;
+        }
+
+        if (item.type === 'news' && !mentionsCompany(item, await _companyName(item.symbol))) {
             skipped += 1;
             continue;
         }
@@ -519,5 +585,8 @@ module.exports = {
     processUserSignals,
     runSignalCycle,
     startStockSignalScheduler,
-    stopStockSignalScheduler
+    stopStockSignalScheduler,
+    mentionsCompany,
+    companyKeyword,
+    _sendItemToTelegram: sendItemToTelegram
 };

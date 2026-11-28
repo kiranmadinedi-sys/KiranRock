@@ -230,68 +230,10 @@ function resetOracleCycleBudget() {
     _oracleCycleCount = 0;
 }
 
-// ─── FOMC CALENDAR ────────────────────────────────────────────────────────────
-// Fed decision days (the second day of each 2-day meeting, ~2 PM ET announcement).
-// Update this list each January when the Fed publishes the new year's schedule.
-// Source: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
-const FOMC_DECISION_DATES = new Set([
-    // 2025
-    '2025-01-29', '2025-03-19', '2025-05-07', '2025-06-18',
-    '2025-07-30', '2025-09-17', '2025-10-29', '2025-12-10',
-    // 2026
-    '2026-01-28', '2026-03-18', '2026-04-29', '2026-06-17',
-    '2026-07-29', '2026-09-16', '2026-10-28', '2026-12-09',
-]);
-
-/**
- * Returns whether today is a Fed decision day or the eve of one.
- * Fed announcements land ~2 PM ET and cause unpredictable whipsaws —
- * raise minBuyScore on decision day (+10) and the day before (+5).
- */
-function checkFomcWindow() {
-    const toKey = (d) => d.toISOString().slice(0, 10);
-    const today    = new Date();
-    const tomorrow = new Date(today); tomorrow.setDate(today.getDate() + 1);
-
-    const todayKey    = toKey(today);
-    const tomorrowKey = toKey(tomorrow);
-
-    if (FOMC_DECISION_DATES.has(todayKey)) {
-        return { isFomcDay: true, isFomcEve: false, date: todayKey };
-    }
-    if (FOMC_DECISION_DATES.has(tomorrowKey)) {
-        return { isFomcDay: false, isFomcEve: true, nextDate: tomorrowKey };
-    }
-    return { isFomcDay: false, isFomcEve: false };
-}
-
-// ─── MACRO RELEASE CALENDAR (CPI + NFP) ──────────────────────────────────────
-// CPI release dates (BLS publishes ~8:30 AM ET, 2nd or 3rd Tuesday/Wednesday of month).
-// NFP / Jobs Report dates (BLS publishes ~8:30 AM ET, first Friday of each month).
-// Both cause immediate directionally-ambiguous volatility spikes — raise bar for new entries.
-// Update each January. Source: https://www.bls.gov/schedule/news_release/cpi.htm
-//                              https://www.bls.gov/schedule/news_release/empsit.htm
-const CPI_RELEASE_DATES = new Set([
-    // 2025
-    '2025-01-15', '2025-02-12', '2025-03-12', '2025-04-10',
-    '2025-05-13', '2025-06-11', '2025-07-15', '2025-08-12',
-    '2025-09-10', '2025-10-15', '2025-11-13', '2025-12-10',
-    // 2026
-    '2026-01-14', '2026-02-11', '2026-03-11', '2026-04-09',
-    '2026-05-13', '2026-06-10', '2026-07-14', '2026-08-12',
-    '2026-09-09', '2026-10-14', '2026-11-12', '2026-12-09',
-]);
-
-const NFP_RELEASE_DATES = new Set([
-    // 2025
-    '2025-01-10', '2025-02-07', '2025-03-07', '2025-04-04',
-    '2025-05-02', '2025-06-06', '2025-07-03', '2025-08-01',
-    '2025-09-05', '2025-10-03', '2025-11-07', '2025-12-05',
-    // 2026
-    '2026-01-09', '2026-02-06', '2026-03-06', '2026-04-03',
-    '2026-05-01', '2026-06-05', '2026-07-02', '2026-08-07',
-    '2026-09-04', '2026-10-02', '2026-11-06', '2026-12-04',
-]);
+// ─── FOMC / CPI / JOBS-REPORT CALENDAR ────────────────────────────────────────
+// Moved to utils/macroEventCalendar.js 2026-11-28 (shared with Blitz). That move also fixed
+// December CPI (Dec 10, not Dec 9) and computes "today" in New York time, not UTC.
+const { checkFomcWindow, checkMacroReleaseWindow } = require('../utils/macroEventCalendar');
 
 // ─── US MARKET HOLIDAY CALENDAR ───────────────────────────────────────────────
 // Moved to utils/marketCalendar.js 2026-09-06 — isMarketOpen() below (and 4 other
@@ -320,21 +262,7 @@ function isPostHolidayReturnDay() {
     return false;
 }
 
-/** Returns the macro release event for today/tomorrow, or null. */
-function checkMacroReleaseWindow() {
-    const toKey = (d) => d.toISOString().slice(0, 10);
-    const today    = new Date();
-    const tomorrow = new Date(today); tomorrow.setDate(today.getDate() + 1);
-    const todayKey    = toKey(today);
-    const tomorrowKey = toKey(tomorrow);
 
-    const events = [];
-    if (CPI_RELEASE_DATES.has(todayKey))    events.push({ type: 'CPI',  timing: 'today',    date: todayKey });
-    if (NFP_RELEASE_DATES.has(todayKey))    events.push({ type: 'NFP',  timing: 'today',    date: todayKey });
-    if (CPI_RELEASE_DATES.has(tomorrowKey)) events.push({ type: 'CPI',  timing: 'tomorrow', date: tomorrowKey });
-    if (NFP_RELEASE_DATES.has(tomorrowKey)) events.push({ type: 'NFP',  timing: 'tomorrow', date: tomorrowKey });
-    return events; // empty array = no event
-}
 
 /**
  * Options Expiration (OPEX) — 3rd Friday of each month.

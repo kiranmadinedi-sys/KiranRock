@@ -66,3 +66,33 @@ describe('Blitz end-of-day entry cutoff', () => {
         expect(intradayBroker.sellIntraday).not.toHaveBeenCalled();
     });
 });
+
+describe('Blitz macro-event windows (2026-11-28)', () => {
+    const dataProvider = require('../src/services/dataProvider');
+    const dyn = require('../src/services/dynamicUniverseService');
+    const user = { id: 'u1', force_flat_eod: true, max_open_positions: 3, max_daily_trades: 10, daily_loss_limit: '-100', min_score: 0,
+        max_position_notional: '1000', allocation_amount: '1000' };
+    beforeEach(() => {
+        jest.clearAllMocks();
+        jest.useFakeTimers();
+        intradayDb.getPositions.mockResolvedValue([]);
+        intradayDb.getTodayTradeCount.mockResolvedValue(0);
+        intradayDb.getTodayPnl.mockResolvedValue(0);
+        dyn.getIntradayMovers.mockReturnValue([]);
+        dataProvider.getQuote.mockResolvedValue(null);
+    });
+    afterEach(() => jest.useRealTimers());
+
+    test('Fed decision day 1:55 PM ET → no quotes fetched, no entries', async () => {
+        jest.setSystemTime(new Date('2026-12-09T18:55:00Z')); // 13:55 EST
+        expect(await scanForUser(user)).toEqual({ opportunities: 0, trades: 0 });
+        expect(dataProvider.getQuote).not.toHaveBeenCalled();
+        expect(intradayBroker.buyIntraday).not.toHaveBeenCalled();
+    });
+
+    test('jobs-report day after 10:00 AM ET → scanning resumes', async () => {
+        jest.setSystemTime(new Date('2026-12-04T15:05:00Z')); // 10:05 EST
+        await scanForUser(user).catch(() => {});
+        expect(dataProvider.getQuote).toHaveBeenCalled();
+    });
+});

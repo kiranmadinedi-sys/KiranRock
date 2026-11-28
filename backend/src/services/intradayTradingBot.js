@@ -37,6 +37,7 @@ const UNIVERSE = [
 // change, so this can never make Blitz's tradeable universe worse, only
 // occasionally wider.
 const MAX_DYNAMIC_MOVERS = 8;
+const _blackoutLogged = new Set(); // log an event-window skip once per user per window per day, not every minute
 
 /**
  * Simple momentum + volume score, 0-100. Not trying to match swing's much
@@ -84,6 +85,19 @@ async function scanForUser(user) {
     const todayPnl = await intradayDb.getTodayPnl(user.id);
     if (todayPnl <= parseFloat(config.daily_loss_limit)) {
         logger.warn('[Blitz] Daily loss limit reached — skipping new entries', { userId: user.id, todayPnl });
+        return { opportunities: 0, trades: 0 };
+    }
+
+    // Scheduled macro events (2026-11-28): no new entries in the minutes around a Fed decision
+    // or the open on a CPI / jobs-report day. With 1% stops those swings stop Blitz out on noise.
+    // Exits / stops / EOD flatten run in monitorPositionsForUser and are untouched.
+    const blackout = require('../utils/macroEventCalendar').blitzEventBlackout();
+    if (blackout.blocked) {
+        const key = `${user.id}:${new Date().toDateString()}:${blackout.reason}`;
+        if (!_blackoutLogged.has(key)) {
+            logger.info('[Blitz] Event window — skipping new entries', { userId: user.id, reason: blackout.reason });
+            _blackoutLogged.add(key);
+        }
         return { opportunities: 0, trades: 0 };
     }
 

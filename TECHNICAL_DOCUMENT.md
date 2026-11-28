@@ -503,7 +503,7 @@ Health: `GET /health`, `/api/system/health-dashboard`, `/api/system/live-readine
 
 ### 11.3 Tests
 
-- `cd backend; npx jest`: 792 tests (3 todo) in 118 suites on 2026-11-28. Run from `backend/`; running from the repo root picks up unrelated suites.
+- `cd backend; npx jest`: 798 tests (3 todo) in 119 suites on 2026-11-28. Run from `backend/`; running from the repo root picks up unrelated suites.
 - Jest doesn't load the worker entry point, so after edits also run `node --check src/worker.js`.
 
 ---
@@ -575,3 +575,4 @@ These findings come from our own data and drive current decisions. Each has a da
 | Nov 26 | Nightly scan never STARTS on a weekend or NYSE holiday (guard inside `runNightlyUniverseScan`, so every launcher is covered; the 4:15 PM trigger also skips holidays). Thanksgiving had launched a full scan stamped with the holiday date. A run already in progress across midnight is unaffected. |
 | Nov 28 | Telegram news alerts: (1) the story must mention the company (ticker as a whole word, the company's first name word, or an alias; unknown name fails open). Replaying the last 7 days blocked 127 of 255 off-topic stories. (2) The admin cc is sent only if the admin chat hasn't already had the story; the cc is recorded under the admin's user so their own feed won't resend it. |
 | Nov 28 | Weekly score validation now leads with the WHOLE nightly list (score 80+ / 70-79 / <70, buying at the next open, 5-day return vs the day's average and vs SPY). The old top-vs-bottom spread covers only the ~100 reviewed movers a day and is now labelled that way. Oct 5 – Nov 20: 80+ was +1.40pp vs average and +0.33pp vs SPY; the overnight gap cost about 0. |
+| Nov 28 | Macro calendar moved to `utils/macroEventCalendar.js`, shared by the swing bot and Blitz. December CPI corrected to Dec 10 (was Dec 9). "Today" is now the New York date, not UTC (UTC rolled to tomorrow after 7 PM ET). Blitz takes no new entries 9:30–10:00 AM ET on CPI and jobs-report days, or 1:30–3:00 PM ET on Fed decision days; exits are unaffected. |

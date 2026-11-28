@@ -202,35 +202,102 @@ async function newsContext(evt, deps = {}) {
     }
 }
 
-// ── Market reaction (SPY) ─────────────────────────────────────────────────────
+// ── Market reaction (SPY, QQQ, VIXY) ──────────────────────────────────────────
+// Measured from the release itself (8:30 AM ET for jobs / CPI, 2:00 PM ET for the Fed), not from the
+// prior close — that mixed in the overnight move (review 2026-11-28). Before 9:30 our IEX feed trades
+// thinly, so every window records whether a bar actually printed after the release; with no fresh
+// pre-release bar an 8:30 event falls back to the prior close and says so. VIXY (VIX-futures ETF) is
+// the intraday fear proxy: live VIX is not available to us (CBOE 403); FRED's daily VIX close is added
+// the next day with the 2-year yield.
 
-async function _spyBars(dateKey, deps) {
-    if (deps.spyBars) return deps.spyBars(dateKey);
+const REACT_SYMBOLS = ['SPY', 'QQQ', 'VIXY'];
+const WINDOWS = [5, 15, 30, 60];
+
+function eventMinute(evt) { return evt.type === 'FOMC' ? 14 * 60 : 8 * 60 + 30; }
+
+async function _bars(dateKey, deps) {
+    if (deps.bars) return deps.bars(dateKey);
     const Alpaca = require('@alpacahq/alpaca-trade-api');
     const c = new Alpaca({ keyId: process.env.ALPACA_KEY_ID, secretKey: process.env.ALPACA_SECRET_KEY, paper: true });
     const prev = require('../utils/marketCalendar').previousTradingDay(dateKey);
-    const daily = [];
-    for await (const b of c.getBarsV2('SPY', { start: prev, end: dateKey, timeframe: '1Day', feed: 'iex' })) daily.push(b);
-    const intra = [];
-    for await (const b of c.getBarsV2('SPY', { start: `${dateKey}T13:00:00Z`, end: `${dateKey}T21:30:00Z`, timeframe: '5Min', feed: 'iex' })) intra.push(b);
-    const prevBar = daily.find(b => String(b.Timestamp).startsWith(prev));
-    return { prevClose: prevBar ? (prevBar.ClosePrice ?? prevBar.c) : null,
-             bars: intra.map(b => ({ t: new Date(b.Timestamp), c: b.ClosePrice ?? b.c })) };
+    const daily = await c.getMultiBarsV2(REACT_SYMBOLS, { start: prev, end: dateKey, timeframe: '1Day', feed: 'iex' });
+    const intra = await c.getMultiBarsV2(REACT_SYMBOLS, { start: `${dateKey}T11:30:00Z`, end: `${dateKey}T21:30:00Z`, timeframe: '5Min', feed: 'iex' });
+    const out = {};
+    for (const sym of REACT_SYMBOLS) {
+        const p = (daily.get(sym) || []).find(b => String(b.Timestamp).startsWith(prev));
+        out[sym] = { prevClose: p ? (p.ClosePrice ?? p.c) : null,
+                     bars: (intra.get(sym) || []).map(b => ({ t: new Date(b.Timestamp), c: b.ClosePrice ?? b.c })) };
+    }
+    return out;
 }
 
-/** SPY move from the base to `untilEtMin` (ET minutes) on the event day. */
-async function spyReaction(evt, untilEtMin, deps = {}) {
+/**
+ * Reaction of one symbol. 5-min bars are stamped at their start, so the price at event+w is the close
+ * of the last bar starting at or before event+w−5; it only counts if that bar started after the release.
+ */
+function symbolReaction({ prevClose, bars }, evMin, extra = {}) {
+    const startMin = b => etMin(b.t);
+    const lastAtOrBefore = m => { let last = null; for (const b of bars) if (startMin(b) <= m) last = b; return last; };
+    const pre = lastAtOrBefore(evMin - 5);
+    let base = null, baseFrom = null;
+    if (pre && startMin(pre) >= evMin - 60) { base = pre.c; baseFrom = `last trade before the release (${_hhmm(startMin(pre) + 5)} ET)`; }
+    else if (evMin < 9 * 60 + 30 && prevClose > 0) { base = prevClose; baseFrom = 'prior close (no pre-market trades before the release)'; }
+    if (!(base > 0)) return null;
+    const at = m => { const b = lastAtOrBefore(m - 5); return b && startMin(b) >= evMin ? { price: r2(b.c), pct: r2((b.c / base - 1) * 100) } : null; };
+    const windows = Object.fromEntries(WINDOWS.map(w => [w, at(evMin + w)]));
+    const named = Object.fromEntries(Object.entries(extra).map(([k, m]) => [k, at(m)]));
+    return { base: r2(base), baseFrom, barsAfterRelease: bars.filter(b => startMin(b) >= evMin && startMin(b) < evMin + 60).length, windows, ...named };
+}
+const _hhmm = m => `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`;
+
+/** All symbols; for 8:30 releases also 'by10' (10:00 AM ET); 'close' when asked. */
+async function marketReaction(evt, deps = {}, { close = false } = {}) {
     try {
-        const { prevClose, bars } = await _spyBars(evt.date, deps);
-        const at = m => { let last = null; for (const b of bars) { if (etMin(b.t) <= m) last = b; } return last?.c ?? null; };
-        const base = evt.type === 'FOMC' ? at(13 * 60 + 55) : prevClose; // Fed: just before 2 PM; 8:30 releases: prior close
-        const now = at(untilEtMin);
-        if (!(base > 0 && now > 0)) return null;
-        return { base: r2(base), price: r2(now), pct: r2((now / base - 1) * 100) };
+        const raw = await _bars(evt.date, deps);
+        const evMin = eventMinute(evt);
+        const extra = {};
+        if (evt.type !== 'FOMC') extra.by10 = 10 * 60;
+        if (close) extra.close = 16 * 60;
+        const out = { eventEt: _hhmm(evMin), symbols: {} };
+        for (const sym of REACT_SYMBOLS) if (raw[sym]) out.symbols[sym] = symbolReaction(raw[sym], evMin, extra);
+        // One number for the running record: SPY +30 min, else (thin pre-market) SPY by 10:00 AM ET.
+        const spy = out.symbols.SPY;
+        out.primary = spy?.windows?.[30] ? { pct: spy.windows[30].pct, basis: 'SPY +30 min' }
+            : spy?.by10 ? { pct: spy.by10.pct, basis: 'SPY by 10:00 AM ET (thin pre-market)' } : null;
+        return out;
     } catch (err) {
-        logger.warn('[MacroEvent] SPY reaction read failed', { error: err.message });
+        logger.warn('[MacroEvent] Market reaction read failed', { error: err.message });
         return null;
     }
+}
+
+// ── Next-day official dailies: 2-year Treasury yield and VIX close (FRED) ──────
+
+async function fredDailyChange(seriesId, dateKey, deps = {}) {
+    if (deps.fredSeries) return deps.fredSeries(seriesId, dateKey);
+    const r = await axios.get('https://api.stlouisfed.org/fred/series/observations', {
+        params: { series_id: seriesId, api_key: process.env.FRED_API_KEY, file_type: 'json', sort_order: 'desc', limit: 12, observation_end: dateKey }, timeout: 15000 });
+    const obs = (r.data?.observations || []).filter(o => o.value !== '.' && Number.isFinite(Number(o.value)));
+    const day = obs.find(o => o.date === dateKey);
+    const prev = obs.find(o => o.date < dateKey);
+    if (!day || !prev) return null; // not published yet
+    return { prev: Number(prev.value), day: Number(day.value), change: r2(Number(day.value) - Number(prev.value)) };
+}
+
+/**
+ * Which way stocks "should" move if the usual reading holds: hot data down / cool data up while the
+ * market leans to hikes or cuts; a Fed decision more dovish than the favourite up, more hawkish down.
+ * null = no expectation (in-line print, split market, unknown).
+ */
+const FED_RANK = t => /cut >|cut >25|cut&gt;/i.test(t) ? 0 : /cut/i.test(t) ? 1 : /maintain|hold/i.test(t) ? 2 : /hike >|hike&gt;/i.test(t) ? 4 : /hike/i.test(t) ? 3 : null;
+function expectedDirection(evt, verdict, { fedLean = null, decision = null, favourite = null } = {}) {
+    if (evt.type === 'FOMC') {
+        if (verdict !== 'SURPRISE' || !decision || !favourite) return null;
+        const a = FED_RANK(decision), f = FED_RANK(favourite);
+        return a == null || f == null || a === f ? null : (a < f ? 1 : -1);
+    }
+    if (!fedLean || fedLean === 'split') return null;
+    return verdict === 'HOT' ? -1 : verdict === 'COLD' ? 1 : null;
 }
 function etMin(d) {
     const p = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: 'numeric', hour12: false }).formatToParts(d);
@@ -253,9 +320,11 @@ async function ensureTable() {
     _ready = true;
 }
 async function _done(key) { return (await query(`SELECT 1 FROM macro_event_log WHERE key = $1`, [key])).rows.length > 0; }
+// Pre-release snapshots (preview_*) are WRITE-ONCE: an expectation is never revised after the fact,
+// or a later study would grade surprises against numbers nobody had before the release.
 async function _save(evt, kind, data, text) {
     await query(`INSERT INTO macro_event_log (key, event_type, event_date, kind, data, text) VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, text = EXCLUDED.text`,
+                 ON CONFLICT (key) DO ${kind.startsWith('preview') ? 'NOTHING' : 'UPDATE SET data = EXCLUDED.data, text = EXCLUDED.text'}`,
         [`${evt.type}:${evt.date}:${kind}`, evt.type, evt.date, kind, JSON.stringify(data ?? null), text ?? null]);
 }
 
@@ -264,11 +333,13 @@ async function history(type) {
     const rows = (await query(`SELECT data FROM macro_event_log WHERE event_type = $1 AND kind = 'outcome' ORDER BY event_date`, [type])).rows;
     const by = {};
     for (const { data } of rows) {
-        const v = data?.verdict, m = data?.reaction?.pct;
+        const v = data?.verdict, m = data?.reaction?.primary?.pct ?? data?.reaction?.pct;
         if (!v || !Number.isFinite(m)) continue;
         (by[v] = by[v] || []).push(m);
     }
-    return { n: rows.length, by: Object.fromEntries(Object.entries(by).map(([k, a]) => [k, { n: a.length, avgSpyPct: r2(a.reduce((s, x) => s + x, 0) / a.length) }])) };
+    const tested = rows.filter(r => r.data?.direction?.expected != null && r.data?.direction?.actual != null);
+    const direction = { tested: tested.length, matched: tested.filter(r => r.data.direction.expected === r.data.direction.actual).length };
+    return { n: rows.length, direction, by: Object.fromEntries(Object.entries(by).map(([k, a]) => [k, { n: a.length, avgSpyPct: r2(a.reduce((s, x) => s + x, 0) / a.length) }])) };
 }
 
 // ── Message building ──────────────────────────────────────────────────────────
@@ -290,7 +361,8 @@ function ratePathRead(fedOdds) {
     const read = hike > cut + 0.15 ? 'the market is leaning toward HIKES, so hot data usually hurts stocks (more hikes) and cool data helps'
         : cut > hike + 0.15 ? 'the market is leaning toward CUTS, so cool data usually helps (more cuts) unless it looks like recession, and hot data hurts'
         : 'the market is split, so the reaction can go either way';
-    return { hike, cut, hold, text: `Next Fed meeting odds: hike ${pct(hike)} · hold ${pct(hold)} · cut ${pct(cut)} — ${read}.` };
+    const lean = hike > cut + 0.15 ? 'hikes' : cut > hike + 0.15 ? 'cuts' : 'split';
+    return { hike, cut, hold, lean, text: `Next Fed meeting odds: hike ${pct(hike)} · hold ${pct(hold)} · cut ${pct(cut)} — ${read}.` };
 }
 
 /** Plain-English warning when the market's expected print is far from the last 3 official prints. */
@@ -367,10 +439,12 @@ async function buildPreview(evt, deps = {}) {
     L.push('', '<b>Our record so far</b> (SPY first reaction after past prints):');
     const hv = Object.entries(hist.by);
     L.push(hv.length ? '  ' + hv.map(([k, v]) => `${k}: ${sign(v.avgSpyPct, 2)}% avg (n ${v.n})`).join(' · ') : '  none yet; this event will be the first data point.');
+    if (hist.direction?.tested) L.push(`  Market moved the usual way after a surprise: ${hist.direction.matched} of ${hist.direction.tested}`);
+    L.push(`  <i>Study milestones: 10 events collect · 20 check accuracy · 30 consider a shadow test. Now: ${hist.n}.</i>`);
     L.push('', `<b>Bot today:</b> ${GATE_TEXT[evt.type]}`, '<i>Report only: nothing here places trades or changes scores.</i>');
 
     const data = { exp, // ladders kept: the outcome is judged against these PRE-release prices (settled markets read 0 / 100)
-                   official, target, fedOdds, news: news ? { sources: news.sources } : null };
+                   official, target, fedOdds, fedLean: rp?.lean || null, news: news ? { sources: news.sources } : null, takenAt: new Date().toISOString() };
     return { data, text: L.join('\n'), exp };
 }
 
@@ -400,41 +474,58 @@ function verdictFromPercentile(pct, inverse = false) {
 }
 
 async function buildOutcome(evt, actual, deps = {}) {
-    const exp = await expectations(evt, deps); // fallback only — after settlement these prices read 0 / 100
-    const pre = (await query(`SELECT data FROM macro_event_log WHERE key IN ($1, $2) ORDER BY (kind = 'preview_day') DESC LIMIT 1`,
-        [`${evt.type}:${evt.date}:preview_day`, `${evt.type}:${evt.date}:preview_eve`])).rows[0]?.data?.exp || null;
-    const reactAt = evt.type === 'FOMC' ? 14 * 60 + 30 : 10 * 60;
-    const reaction = await spyReaction(evt, reactAt, deps);
+    // Graded ONLY against the pre-release snapshot. Never against prices read after the release:
+    // settled Kalshi markets read 0 / 100 and would make every print look like an extreme surprise.
+    const snap = (await query(`SELECT data FROM macro_event_log WHERE key IN ($1, $2) ORDER BY (kind = 'preview_day') DESC LIMIT 1`,
+        [`${evt.type}:${evt.date}:preview_day`, `${evt.type}:${evt.date}:preview_eve`])).rows[0]?.data || null;
+    const pre = snap?.exp || null;
+    const reaction = await marketReaction(evt, deps);
     const L = [`📣 <b>${LABEL[evt.type]} result — ${evt.date}</b>`, ''];
     let verdict = null; const detail = {};
+    if (!pre) L.push('⚠️ No pre-release market snapshot was saved, so this print is recorded but not graded (prices after the release would be misleading).');
     if (evt.type === 'NFP') {
-        const pts = pre?.payrolls?.pts || exp?.payrolls?.pts || [];
-        const pc = percentileOf(pts, actual.payrollsChange);
+        const pc = pre ? percentileOf(pre.payrolls?.pts || [], actual.payrollsChange) : null;
         verdict = verdictFromPercentile(pc);
-        const med = pre?.payrolls?.median ?? exp?.payrolls?.median;
-        L.push(`Payrolls: <b>${fmtJobs(actual.payrollsChange)}</b> vs expected ${med != null ? fmtJobs(med) : 'n/a'} — stronger than ${pc ?? '?'}% of market expectations → <b>${verdict || 'n/a'}</b>`);
+        const med = pre?.payrolls?.median;
+        L.push(`Payrolls: <b>${fmtJobs(actual.payrollsChange)}</b> vs expected ${med != null ? fmtJobs(med) : 'n/a'}${pc != null ? ` — stronger than ${pc}% of market expectations` : ''} → <b>${verdict || 'not graded'}</b>`);
         if (actual.unemployment != null) {
-            const upc = percentileOf(pre?.unemployment?.pts || exp?.unemployment?.pts || [], actual.unemployment);
-            const umed = pre?.unemployment?.median ?? exp?.unemployment?.median;
-            L.push(`Unemployment: <b>${actual.unemployment}%</b> vs expected ${umed != null ? umed.toFixed(2) + '%' : 'n/a'} (higher than ${upc ?? '?'}% of bets; higher = weaker)`);
+            const upc = pre ? percentileOf(pre.unemployment?.pts || [], actual.unemployment) : null;
+            const umed = pre?.unemployment?.median;
+            L.push(`Unemployment: <b>${actual.unemployment}%</b> vs expected ${umed != null ? umed.toFixed(2) + '%' : 'n/a'}${upc != null ? ` (higher than ${upc}% of bets; higher = weaker)` : ''}`);
             detail.unemploymentPct = upc;
         }
         detail.payrollsPct = pc;
     } else if (evt.type === 'CPI') {
-        const pc = percentileOf(pre?.cpi?.pts || exp?.cpi?.pts || [], actual.cpiMoM);
+        const pc = pre ? percentileOf(pre.cpi?.pts || [], actual.cpiMoM) : null;
         verdict = verdictFromPercentile(pc);
-        const med = pre?.cpi?.median ?? exp?.cpi?.median;
-        L.push(`CPI m/m: <b>${sign(actual.cpiMoM)}%</b> vs expected ${med != null ? med.toFixed(2) + '%' : 'n/a'} — higher than ${pc ?? '?'}% of market expectations → <b>${verdict || 'n/a'}</b>`);
+        const med = pre?.cpi?.median;
+        L.push(`CPI m/m: <b>${sign(actual.cpiMoM)}%</b> vs expected ${med != null ? med.toFixed(2) + '%' : 'n/a'}${pc != null ? ` — higher than ${pc}% of market expectations` : ''} → <b>${verdict || 'not graded'}</b>`);
         detail.cpiPct = pc;
     } else {
-        const odds = pre?.odds || exp?.odds || {};
-        const p = odds[actual.decision];
+        const odds = pre?.odds || null;
+        const p = odds ? odds[actual.decision] : null;
         verdict = p == null ? null : p >= 0.6 ? 'IN LINE' : 'SURPRISE';
-        L.push(`Decision: <b>${esc(actual.decision)}</b> — the market had given it ${p != null ? Math.round(p * 100) + '%' : 'n/a'} → <b>${verdict || 'n/a'}</b>`);
+        L.push(`Decision: <b>${esc(actual.decision)}</b>${p != null ? ` — the market had given it ${Math.round(p * 100)}%` : ''} → <b>${verdict || 'not graded'}</b>`);
+        if (odds) detail.favourite = Object.entries(odds).sort((a, b) => (b[1] || 0) - (a[1] || 0))[0]?.[0] || null;
     }
-    if (reaction) L.push(`SPY first reaction: <b>${sign(reaction.pct, 2)}%</b> (${evt.type === 'FOMC' ? '1:55 → 2:30 PM ET' : 'prior close → 10:00 AM ET'})`);
-    L.push('', '<i>Stored for the surprise study. Report only.</i>');
-    return { data: { actual, verdict, detail, reaction }, text: L.join('\n') };
+
+    if (reaction) {
+        const f = w => (w ? `${sign(w.pct, 2)}%` : '—');
+        L.push('', `<b>Market reaction</b> from the ${reaction.eventEt} ET release (— = no trade yet on our feed):`);
+        for (const sym of ['SPY', 'QQQ', 'VIXY']) {
+            const r = reaction.symbols[sym]; if (!r) continue;
+            if (!Object.values(r.windows).some(Boolean) && !r.by10) continue; // no trades on our feed yet
+            const by10 = r.by10 !== undefined ? ` · by 10:00 ${f(r.by10)}` : '';
+            L.push(`  ${sym}${sym === 'VIXY' ? ' (fear gauge)' : ''}: 5m ${f(r.windows[5])} · 15m ${f(r.windows[15])} · 30m ${f(r.windows[30])} · 60m ${f(r.windows[60])}${by10}`);
+        }
+        const spy = reaction.symbols.SPY;
+        if (spy) L.push(`  <i>Base: ${esc(spy.baseFrom)}; ${spy.barsAfterRelease} SPY bars in the first hour.</i>`);
+    }
+    const expDir = expectedDirection(evt, verdict, { fedLean: snap?.fedLean, decision: actual.decision, favourite: detail.favourite });
+    const actDir = reaction?.primary ? Math.sign(reaction.primary.pct) || null : null;
+    if (expDir != null && actDir != null) L.push(`Usual reading said stocks ${expDir > 0 ? 'UP' : 'DOWN'}; ${reaction.primary.basis} went ${actDir > 0 ? 'UP' : 'DOWN'} → ${expDir === actDir ? '✅ matched' : '❌ did not match'}`);
+    L.push('', '<i>2-year yield and VIX close are added tomorrow from FRED. Stored for the surprise study. Report only.</i>');
+    return { data: { actual, verdict, detail, reaction, direction: { expected: expDir, actual: actDir }, graded: !!pre }, text: L.join('\n') };
 }
 
 // ── Delivery + scheduler ──────────────────────────────────────────────────────
@@ -459,9 +550,39 @@ async function runTick(now = new Date(), deps = {}) {
     }
     for (const evt of eventsOn(today)) {
         if (m >= 8 * 60 && m < 8 * 60 + 25) await _step(evt, 'preview_day', async () => buildPreview(evt, deps), deps);
-        const outcomeFrom = evt.type === 'FOMC' ? 14 * 60 + 35 : 10 * 60 + 5;
+        // release + 65 min, so the 60-minute window exists (jobs / CPI 9:35 AM ET, Fed 3:05 PM ET)
+        const outcomeFrom = eventMinute(evt) + 65;
         if (m >= outcomeFrom && m < 16 * 60 + 30) await _outcome(evt, deps);
         if (m >= 16 * 60 + 10 && m < 20 * 60) await _close(evt, deps);
+    }
+    // Official daily 2-year yield + VIX close (FRED posts them the next business day): no message.
+    for (const evt of _recentEvents(today, 7)) await _dailies(evt, deps);
+}
+
+function _recentEvents(today, days) {
+    const out = [];
+    const d = new Date(`${today}T12:00:00Z`);
+    for (let i = 0; i <= days; i++) { out.push(...eventsOn(d.toISOString().slice(0, 10))); d.setUTCDate(d.getUTCDate() - 1); }
+    return out;
+}
+
+const _dailyTried = new Map();
+async function _dailies(evt, deps) {
+    const key = `${evt.type}:${evt.date}:outcome`;
+    const row = (await query(`SELECT data FROM macro_event_log WHERE key = $1`, [key])).rows[0];
+    if (!row?.data || row.data.dailies) return;
+    const last = _dailyTried.get(key) || 0;
+    if (Date.now() - last < 60 * 60 * 1000 && !deps.noWait) return; // at most hourly
+    _dailyTried.set(key, Date.now());
+    try {
+        const dgs2 = await fredDailyChange('DGS2', evt.date, deps);
+        const vix = await fredDailyChange('VIXCLS', evt.date, deps);
+        if (!dgs2 && !vix) return; // not published yet
+        const dailies = { twoYearYield: dgs2 && { ...dgs2, changeBp: Math.round(dgs2.change * 100) }, vixClose: vix };
+        await query(`UPDATE macro_event_log SET data = data || $2::jsonb WHERE key = $1`, [key, JSON.stringify({ dailies })]);
+        logger.info('[MacroEvent] Dailies added', { key, dailies });
+    } catch (err) {
+        logger.warn('[MacroEvent] Dailies failed (retries)', { key, error: err.message });
     }
 }
 
@@ -516,15 +637,18 @@ async function _close(evt, deps) {
     if (await _done(key)) return;
     const out = (await query(`SELECT data FROM macro_event_log WHERE key = $1`, [`${evt.type}:${evt.date}:outcome`])).rows[0]?.data;
     if (!out) return;
-    const close = await spyReaction(evt, 16 * 60, deps);
+    const rx = await marketReaction(evt, deps, { close: true });
+    const close = rx?.symbols?.SPY?.close;
     if (!close) return;
-    await _save(evt, 'close', { close }, null);
-    await query(`UPDATE macro_event_log SET data = data || $2::jsonb WHERE key = $1`, [`${evt.type}:${evt.date}:outcome`, JSON.stringify({ closeReaction: close })]);
-    await _send(`📊 <b>${LABEL[evt.type]} ${evt.date}</b> — SPY by the close: <b>${sign(close.pct, 2)}%</b> (verdict was ${out.verdict || 'n/a'}; first reaction ${out.reaction ? sign(out.reaction.pct, 2) + '%' : 'n/a'})`,
+    const qqq = rx.symbols.QQQ?.close, vixy = rx.symbols.VIXY?.close;
+    await _save(evt, 'close', { close: rx }, null);
+    await query(`UPDATE macro_event_log SET data = data || $2::jsonb WHERE key = $1`, [`${evt.type}:${evt.date}:outcome`, JSON.stringify({ closeReaction: { SPY: close, QQQ: qqq || null, VIXY: vixy || null } })]);
+    await _send(`📊 <b>${LABEL[evt.type]} ${evt.date}</b> — from the release to the close: SPY <b>${sign(close.pct, 2)}%</b>${qqq ? ` · QQQ ${sign(qqq.pct, 2)}%` : ''}${vixy ? ` · VIXY ${sign(vixy.pct, 2)}%` : ''} (verdict ${out.verdict || 'not graded'}; first reaction ${out.reaction?.primary ? sign(out.reaction.primary.pct, 2) + '% (' + out.reaction.primary.basis + ')' : 'n/a'})`,
         `${LABEL[evt.type]} close — ${evt.date}`, deps);
 }
 
 module.exports = {
     runTick, buildPreview, buildOutcome, officialActual, expectations, history, ensureTable,
     eventsOn, referenceMonth, kalshiCode, ladder, quantile, percentileOf, verdictFromPercentile, ratePathRead, trendBreak,
+    symbolReaction, marketReaction, expectedDirection, fredDailyChange,
 };

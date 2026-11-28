@@ -79,3 +79,21 @@ describe('SCORE_UNSCORED_BONUSES env switch', () => {
         expect(UNSCORED_BONUSES.size).toBe(0);
     });
 });
+
+describe('full-list line (2026-11-28)', () => {
+    const { formatReport } = require('../src/services/scoreComponentValidationService');
+    const base = { windowStart: '2026-10-05', windowEnd: '2026-11-20', rows: 2877, components: [], reEnable: [], disable: [],
+        scoreSpread: { all: -0.34, older: -0.52, newer: -0.77 } };
+    test('headline answers on the whole nightly list; reviewed-movers spread is labelled as such', () => {
+        const text = formatReport({ ...base, fullUniverse: { '80+': { n: 9316, exAvg: 1.4, vsSpy: 0.33, beatSpyPct: 57 }, '<70': { n: 65592, exAvg: -0.35, vsSpy: -0.98, beatSpyPct: 50 } } });
+        expect(text).toContain('Whole nightly list');
+        expect(text).toContain('80+: +1.4% vs the day');
+        expect(text).toContain('Within the ~100 reviewed movers');
+        expect(text.indexOf('Whole nightly list')).toBeLessThan(text.indexOf('Within the ~100'));
+    });
+    test('full-list query failure → report still renders without it', () => {
+        const text = formatReport({ ...base, fullUniverse: null });
+        expect(text).not.toContain('Whole nightly list');
+        expect(text).toContain('Within the ~100 reviewed movers');
+    });
+});

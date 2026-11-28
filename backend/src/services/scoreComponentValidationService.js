@@ -114,6 +114,37 @@ function analyzeRows(rows, unscored = new Set()) {
     };
 }
 
+/**
+ * The whole nightly list, not just the reviewed movers (2026-11-28). market_review_snapshots
+ * holds ~100 pre-selected stocks a day (movers / traded / rejected, avg score ~55), so its
+ * top-vs-bottom spread says nothing about the full ~2,200-stock list. Found 11-28: that spread
+ * read −0.34% while, on the full list over the same weeks, score ≥80 beat the day's average by
+ * +1.40pp and SPY by +0.33pp over 5 days, buying at the NEXT open (gap cost ≈ 0).
+ * Returns { bucket: { n, exAvg, vsSpy, beatSpyPct } } for 80+, 70-79, <70.
+ */
+async function fullUniverseBuckets(weeks = 8) {
+    const res = await query(`
+        WITH b AS (SELECT symbol, (timestamp AT TIME ZONE 'UTC')::date bd, open::float o, close::float c,
+                          ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY timestamp) rn
+                     FROM daily_bars WHERE timestamp >= CURRENT_DATE - ($1::int * 7 + 14)),
+             f AS (SELECT b0.symbol fs, b0.bd, GREATEST(-30, LEAST(30, (b5.c / b1.o - 1) * 100)) oc
+                     FROM b b0 JOIN b b1 ON b1.symbol = b0.symbol AND b1.rn = b0.rn + 1
+                               JOIN b b5 ON b5.symbol = b0.symbol AND b5.rn = b0.rn + 5
+                    WHERE b0.c > 0 AND b1.o > 0),
+             x AS (SELECT a.analysis_date dd, a.ai_score s, f.oc FROM daily_universe_analysis a
+                     JOIN f ON f.fs = a.symbol AND f.bd = a.analysis_date
+                    WHERE a.analysis_date >= CURRENT_DATE - ($1::int * 7) AND a.ai_score IS NOT NULL),
+             spy AS (SELECT bd, oc spy_oc FROM f WHERE fs = 'SPY'),
+             e AS (SELECT x.*, oc - AVG(oc) OVER (PARTITION BY dd) ex, spy.spy_oc FROM x JOIN spy ON spy.bd = x.dd)
+        SELECT CASE WHEN s >= 80 THEN '80+' WHEN s >= 70 THEN '70-79' ELSE '<70' END AS bucket,
+               COUNT(*)::int n, AVG(ex)::float ex_avg, AVG(oc - spy_oc)::float vs_spy,
+               100.0 * AVG((oc > spy_oc)::int)::float beat_spy
+        FROM e GROUP BY 1`, [weeks]);
+    const out = {};
+    for (const r of res.rows) out[r.bucket] = { n: r.n, exAvg: +r.ex_avg.toFixed(2), vsSpy: +r.vs_spy.toFixed(2), beatSpyPct: Math.round(r.beat_spy) };
+    return Object.keys(out).length ? out : null;
+}
+
 async function runComponentValidation({ weeks = 8 } = {}) {
     await ensureTable();
     const res = await query(`
@@ -140,6 +171,10 @@ async function runComponentValidation({ weeks = 8 } = {}) {
 
     const { UNSCORED_BONUSES } = require('./enhancedAITradingBot');
     const result = analyzeRows(rows, UNSCORED_BONUSES);
+    result.fullUniverse = await fullUniverseBuckets(weeks).catch(err => {
+        logger.warn('[ScoreValidation] Full-universe buckets failed', { error: err.message });
+        return null;
+    });
     const windowStart = rows.reduce((m, r) => (r.d < m ? r.d : m), rows[0].d);
     const windowEnd   = rows.reduce((m, r) => (r.d > m ? r.d : m), rows[0].d);
 
@@ -159,9 +194,12 @@ function formatReport(r) {
     const fmt = c => `${esc(c.component)}${c.unscored ? ' (unscored)' : ''}: ${c.diff >= 0 ? '+' : ''}${c.diff}% (t ${c.t}; halves ${c.diffOlder} / ${c.diffNewer})`;
     const sp = v => v == null ? 'n/a' : `${v >= 0 ? '+' : ''}${v}%`;
     const top = r.components.slice(0, 4), bottom = r.components.slice(-4).reverse();
+    const fu = r.fullUniverse;
+    const fuLine = b => fu && fu[b] ? `${b}: ${sp(fu[b].exAvg)} vs the day's average, ${sp(fu[b].vsSpy)} vs SPY (beat SPY ${fu[b].beatSpyPct}%, n ${fu[b].n})` : null;
     return [
-        `<b>🧪 Weekly score validation</b> (${r.windowStart} → ${r.windowEnd}, ${r.rows} scans)`,
-        `Does the final score rank? top-vs-bottom 20% over 5d: <b>${sp(r.scoreSpread.all)}</b> (halves ${sp(r.scoreSpread.older)} / ${sp(r.scoreSpread.newer)})`,
+        `<b>🧪 Weekly score validation</b> (${r.windowStart} → ${r.windowEnd}, ${r.rows} reviewed stocks)`,
+        ...(fu ? ['<b>Does the score work? Whole nightly list, buy next open, 5 days:</b>', ...['80+', '70-79', '<70'].map(fuLine).filter(Boolean), ''] : []),
+        `Within the ~100 reviewed movers/traded/rejected stocks a day only — top-vs-bottom 20% of score over 5d: ${sp(r.scoreSpread.all)} (halves ${sp(r.scoreSpread.older)} / ${sp(r.scoreSpread.newer)})`,
         '',
         '<b>Most predictive</b>', ...top.map(fmt),
         '',

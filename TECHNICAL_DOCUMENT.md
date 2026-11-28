@@ -503,7 +503,7 @@ Health: `GET /health`, `/api/system/health-dashboard`, `/api/system/live-readine
 
 ### 11.3 Tests
 
-- `cd backend; npx jest`: 801 tests (3 todo) in 119 suites on 2026-11-28. Run from `backend/`; running from the repo root picks up unrelated suites.
+- `cd backend; npx jest`: 808 tests (3 todo) in 120 suites on 2026-11-28. Run from `backend/`; running from the repo root picks up unrelated suites.
 - Jest doesn't load the worker entry point, so after edits also run `node --check src/worker.js`.
 
 ---
@@ -577,3 +577,4 @@ These findings come from our own data and drive current decisions. Each has a da
 | Nov 28 | Weekly score validation now leads with the WHOLE nightly list (score 80+ / 70-79 / <70, buying at the next open, 5-day return vs the day's average and vs SPY). The old top-vs-bottom spread covers only the ~100 reviewed movers a day and is now labelled that way. Oct 5 – Nov 20: 80+ was +1.40pp vs average and +0.33pp vs SPY; the overnight gap cost about 0. |
 | Nov 28 | Macro calendar moved to `utils/macroEventCalendar.js`, shared by the swing bot and Blitz. December CPI corrected to Dec 10 (was Dec 9). "Today" is now the New York date, not UTC (UTC rolled to tomorrow after 7 PM ET). Blitz takes no new entries 9:30–10:00 AM ET on CPI and jobs-report days, or 1:30–3:00 PM ET on Fed decision days; exits are unaffected. |
 | Nov 28 | Momentum satellite (paper) ended by owner decision: December's rebalance is paused (a satellite_rebalances row for 2026-12), and `windDown` sells every satellite position at the next tick (10:30 ET or later) when that row carries {liquidate:true}. A failed sell stays protected and is retried the next day. Reversal-put shadow logs a once-a-day 'Watching' line and a day summary, so silence can be told apart from 'not running'. |
+| Nov 28 | **Macro event preview + surprise tracker** (`macroEventService.js`, REPORT ONLY) for jobs, CPI and Fed days. **Previews** at 6 PM ET the evening before and 8 AM ET on the day: Kalshi real-money expectations (payrolls / unemployment / CPI ladders → expected value and 25–75% range; Fed hike / hold / cut odds), the official recent trend (BLS API; Fed range from FRED), a news summary (Gemini + Google Search, sources listed, dropped when ungrounded), what counts as a surprise, the rate-path read, a warning when the market expects a sharp break from trend, and our own record so far. **Outcome:** the official actual (BLS polled at most 12 times; Fed from Kalshi settlement) placed in the *pre-release* distribution (HOT / IN LINE / COLD), SPY's first reaction, then the close. Stored in `macro_event_log` for a later study. Uses the existing FRED_API_KEY and GEMINI_API_KEY. |

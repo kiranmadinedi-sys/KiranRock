@@ -1713,6 +1713,9 @@ function startScheduler() {
         require('./bearSideService').runTick().catch(err =>
             console.warn('[BearSide] Tick failed:', err.message)
         );                                 // market hours: paper bear side (inverse ETFs, shorts, put spreads) while regime is BEAR
+        require('./macroEventService').runTick().catch(err =>
+            console.warn('[MacroEvent] Tick failed:', err.message)
+        );                                 // jobs / CPI / Fed days: preview (6 PM ET eve, 8 AM ET day) + surprise tracker — REPORT ONLY
         require('./reversalPutShadowService').runTick().catch(err =>
             console.warn('[ReversalShadow] Tick failed:', err.message)
         );                                 // market hours: SHADOW LOG ONLY (no orders) — mega-cap reversal → put prices, graded later

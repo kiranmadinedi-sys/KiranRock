@@ -167,6 +167,48 @@ async function rebalance(userId, now = new Date()) {
     return { picks, actions };
 }
 
+/**
+ * Ending the test (2026-11-28, owner decision): a satellite_rebalances row whose actions contain
+ * {"liquidate": true} (and not yet {"liquidated": true}) makes the next tick sell every satellite
+ * position through the normal broker path and stop protecting what sold. Anything whose sell fails
+ * stays protected and is retried the next trading day. Paper only, like everything here.
+ */
+async function windDown(userId, now = new Date()) {
+    await ensureTables();
+    await _paperOnly(userId);
+    const r = await query(
+        `SELECT id FROM satellite_rebalances WHERE user_id = $1
+           AND actions @> '[{"liquidate": true}]'::jsonb AND NOT actions @> '[{"liquidated": true}]'::jsonb
+         ORDER BY id LIMIT 1`, [String(userId)]);
+    if (!r.rows.length) return null;
+
+    const core = require('./coreHoldingsService');
+    const broker = require('./brokerService');
+    const sat = (await query(`SELECT symbol FROM core_holdings WHERE user_id = $1 AND active AND sleeve = 'satellite'`, [String(userId)]))
+        .rows.map(x => x.symbol.toUpperCase());
+    const positions = await broker.getPositions(userId);
+    const posBySym = Object.fromEntries(positions.map(p => [String(p.symbol).toUpperCase(), p]));
+    const actions = [];
+    for (const sym of sat) {
+        const p = posBySym[sym];
+        if (!p || !(parseFloat(p.qty) > 0)) { actions.push({ sym, action: 'not_held' }); continue; }
+        try {
+            const res = await broker.sellMarket(userId, sym, parseFloat(p.qty), { executedBy: 'SATELLITE', reason: 'Satellite test ended (owner decision 2026-11-28)' });
+            actions.push({ sym, action: 'sell', qty: res.filledQty ?? p.qty, status: res.status });
+        } catch (err) {
+            actions.push({ sym, action: 'sell_failed', error: err.message });
+        }
+    }
+    const stillHeld = actions.filter(a => a.action === 'sell_failed').map(a => a.sym);
+    await core.setSatelliteSymbols(userId, stillHeld); // unprotect everything that sold
+    if (!stillHeld.length) {
+        await query(`UPDATE satellite_rebalances SET actions = actions || $2::jsonb WHERE id = $1`,
+            [r.rows[0].id, JSON.stringify([{ liquidated: true, at: now.toISOString(), actions }])]);
+    }
+    logger.info('[Satellite] Test wound down', { userId, actions, stillHeld });
+    return { actions, stillHeld };
+}
+
 /** Scheduler tick: first chance each month (trading hours, after 10:30 ET). */
 const _triedOn = new Set();
 async function runTick(now = new Date()) {
@@ -181,6 +223,9 @@ async function runTick(now = new Date()) {
         const key = `${id}:${etToday(now)}`;
         if (_triedOn.has(key)) continue; // at most one attempt per account per day
         _triedOn.add(key);
+        try {
+            if (await windDown(id, now)) continue; // test ended: sell, never rebalance the same day
+        } catch (err) { logger.warn('[Satellite] Wind-down failed (will retry tomorrow)', { userId: id, error: err.message }); continue; }
         try { await rebalance(id, now); } catch (err) { logger.warn('[Satellite] Rebalance failed (will retry tomorrow)', { userId: id, error: err.message }); }
     }
 }
@@ -219,4 +264,4 @@ async function performance() {
              currentPicks: r.rows[r.rows.length - 1].picks.map(p => p.symbol) };
 }
 
-module.exports = { computePicks, rebalance, runTick, performance, refreshFundList, ensureTables, N_PICKS };
+module.exports = { computePicks, rebalance, windDown, runTick, performance, refreshFundList, ensureTables, N_PICKS };

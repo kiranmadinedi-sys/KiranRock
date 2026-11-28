@@ -139,12 +139,21 @@ async function _putChain(headers, symbol, price, today) {
     return r.data?.snapshots || {};
 }
 
+let _spyLowDay = null, _spyLow = null, _spyLowLogged = null;
 async function _detect(headers, now) {
     const today = etDate(now);
     const snaps = (await axios.get(`${DATA}/v2/stocks/snapshots`, { headers, timeout: 15000,
         params: { symbols: ['SPY', ...CFG.universe].join(','), feed: 'iex' } })).data || {};
     const spy = snaps.SPY;
     const spyDayPct = spy?.prevDailyBar?.c > 0 ? ((spy.latestTrade?.p || spy.dailyBar?.c) / spy.prevDailyBar.c - 1) * 100 : null;
+    // Once-a-day heartbeat (2026-11-28): the module is silent without a signal, so a week of zero rows
+    // couldn't tell "no reversal happened" from "never ran". Weakest SPY reading is logged at the last check.
+    if (Number.isFinite(spyDayPct)) _spyLow = (_spyLowDay === today) ? Math.min(_spyLow, spyDayPct) : spyDayPct;
+    if (_spyLowDay !== today) { _spyLowDay = today; logger.info('[ReversalShadow] Watching today (shadow only)', { spyDayPct: r2(spyDayPct), symbols: CFG.universe.length }); }
+    if (etMinutes(now) >= 15 * 60 + 25 && _spyLowLogged !== today) {
+        _spyLowLogged = today;
+        logger.info('[ReversalShadow] Day summary', { weakestSpyDayPct: r2(_spyLow), weakNeeded: CFG.spyMaxDayPct });
+    }
     if (!(spyDayPct <= CFG.spyMaxDayPct)) return [];
     const seen = new Set((await query(`SELECT symbol FROM reversal_put_shadow WHERE d = $1`, [today])).rows.map(r => r.symbol));
     const found = [];

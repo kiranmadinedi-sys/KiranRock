@@ -72,12 +72,26 @@ function _mid(m) {
     return Number.isFinite(l) ? l : null;
 }
 
+// Liquidity of a Kalshi market as it stood at the snapshot: quotes, contracts traded, open interest.
+function _book(m) {
+    const n = v => (Number.isFinite(Number(v)) ? Number(v) : null);
+    return { ticker: m.ticker || null, bid: n(m.yes_bid_dollars), ask: n(m.yes_ask_dollars), vol: n(m.volume_fp ?? m.volume), oi: n(m.open_interest_fp ?? m.open_interest) };
+}
+function liquidity(points) {
+    const vols = points.map(p => p.vol).filter(Number.isFinite), ois = points.map(p => p.oi).filter(Number.isFinite);
+    const spreads = points.filter(p => Number.isFinite(p.bid) && Number.isFinite(p.ask) && p.ask > 0).map(p => p.ask - p.bid);
+    return { contracts: vols.length ? Math.round(vols.reduce((a, b) => a + b, 0)) : null,
+             openInterest: ois.length ? Math.round(ois.reduce((a, b) => a + b, 0)) : null,
+             avgSpreadCents: spreads.length ? r1(spreads.reduce((a, b) => a + b, 0) / spreads.length * 100) : null,
+             markets: points.length };
+}
+
 /** "Above X" ladder → [{ x, p }] by strike ascending, P(above) forced non-increasing. */
 function ladder(markets) {
     const pts = markets.map(m => {
         const x = Number.isFinite(Number(m.floor_strike)) ? Number(m.floor_strike)
             : Number(String(m.yes_sub_title || '').replace(/[^0-9.\-]/g, ''));
-        return { x, p: _mid(m) };
+        return { x, p: _mid(m), ...(_book(m)) };
     }).filter(v => Number.isFinite(v.x) && Number.isFinite(v.p)).sort((a, b) => a.x - b.x);
     let run = 1;
     for (const v of pts) { run = Math.min(run, v.p); v.p = run; }
@@ -114,14 +128,17 @@ async function expectations(evt, deps = {}) {
         if (evt.type === 'FOMC') {
             const ms = await _kalshiMarkets(`KXFEDDECISION-${code}`, deps);
             const odds = {};
-            for (const m of ms) odds[m.yes_sub_title] = _mid(m);
+            const book = {};
+            for (const m of ms) { odds[m.yes_sub_title] = _mid(m); book[m.yes_sub_title] = _book(m); }
             const settled = ms.find(m => m.result === 'yes');
-            return { source: `Kalshi KXFEDDECISION-${code}`, odds, settled: settled ? settled.yes_sub_title : null };
+            return { source: `Kalshi KXFEDDECISION-${code}`, snapshotAt: new Date().toISOString(), odds, book,
+                     liquidity: liquidity(Object.values(book)), settled: settled ? settled.yes_sub_title : null };
         }
         const one = async (series, unit) => {
             const pts = ladder(await _kalshiMarkets(`${series}-${code}`, deps));
             if (pts.length < 3) return null;
-            return { unit, pts, p25: quantile(pts, 0.75), median: quantile(pts, 0.5), p75: quantile(pts, 0.25) };
+            return { unit, source: `Kalshi ${series}-${code}`, snapshotAt: new Date().toISOString(), liquidity: liquidity(pts),
+                     pts, p25: quantile(pts, 0.75), median: quantile(pts, 0.5), p75: quantile(pts, 0.25) };
         };
         if (evt.type === 'NFP') {
             return { source: `Kalshi KXPAYROLLS / KXU3 -${code}`,
@@ -416,6 +433,11 @@ async function buildPreview(evt, deps = {}) {
         for (const [k, v] of Object.entries(exp.odds).sort((x, y) => (y[1] || 0) - (x[1] || 0))) L.push(`  ${esc(k)}: ${pct(v)}`);
     } else L.push('  n/a');
 
+    const liqs = [exp?.payrolls, exp?.unemployment, exp?.cpi, exp].map(e => e?.liquidity).filter(l => l && l.contracts != null);
+    if (liqs.length) {
+        const l = liqs[0];
+        L.push(`  <i>Market depth: ${l.contracts.toLocaleString('en-US')} contracts traded, open interest ${(l.openInterest ?? 0).toLocaleString('en-US')}, average bid-ask ${l.avgSpreadCents ?? '?'}¢ across ${l.markets} prices${l.contracts < 5000 ? ' — ⚠️ thin market, treat with care' : ''}.</i>`);
+    }
     if (official?.payrolls?.length) L.push('', `<b>Recent official prints</b> (BLS): payrolls ${official.payrolls.slice(0, 3).map(d => `${d.label} ${fmtJobs(d.change * 1000)}`).join(', ')}; unemployment ${official.unemployment.map(d => `${d.label} ${d.value}%`).join(', ')}`);
     if (official?.cpi?.length) L.push('', `<b>Recent official prints</b> (BLS): CPI m/m ${official.cpi.slice(0, 3).map(d => `${d.label} ${sign(d.mom)}%`).join(', ')}`);
     // Flag when the market expects a sharp break from the recent trend (11-28: Nov CPI priced at −0.14%
@@ -439,7 +461,7 @@ async function buildPreview(evt, deps = {}) {
     L.push('', '<b>Our record so far</b> (SPY first reaction after past prints):');
     const hv = Object.entries(hist.by);
     L.push(hv.length ? '  ' + hv.map(([k, v]) => `${k}: ${sign(v.avgSpyPct, 2)}% avg (n ${v.n})`).join(' · ') : '  none yet; this event will be the first data point.');
-    if (hist.direction?.tested) L.push(`  Market moved the usual way after a surprise: ${hist.direction.matched} of ${hist.direction.tested}`);
+    if (hist.direction?.tested) L.push(`  Market moved the usual way after a surprise: ${hist.direction.matched} of ${hist.direction.tested} (descriptive only: with this few events it is not proof of an edge, and a right direction is not a profitable trade after costs)`);
     L.push(`  <i>Study milestones: 10 events collect · 20 check accuracy · 30 consider a shadow test. Now: ${hist.n}.</i>`);
     L.push('', `<b>Bot today:</b> ${GATE_TEXT[evt.type]}`, '<i>Report only: nothing here places trades or changes scores.</i>');
 
@@ -556,7 +578,7 @@ async function runTick(now = new Date(), deps = {}) {
         if (m >= 16 * 60 + 10 && m < 20 * 60) await _close(evt, deps);
     }
     // Official daily 2-year yield + VIX close (FRED posts them the next business day): no message.
-    for (const evt of _recentEvents(today, 7)) await _dailies(evt, deps);
+    for (const evt of _recentEvents(today, 10)) { await _dailies(evt, deps); await _followUps(evt, today, deps); }
 }
 
 function _recentEvents(today, days) {
@@ -583,6 +605,46 @@ async function _dailies(evt, deps) {
         logger.info('[MacroEvent] Dailies added', { key, dailies });
     } catch (err) {
         logger.warn('[MacroEvent] Dailies failed (retries)', { key, error: err.message });
+    }
+}
+
+// 1- and 3-trading-day follow-ups from the release base (reactions can reverse): SPY + QQQ closes.
+async function _dailyCloses(fromKey, deps) {
+    if (deps.dailyCloses) return deps.dailyCloses(fromKey);
+    const Alpaca = require('@alpacahq/alpaca-trade-api');
+    const c = new Alpaca({ keyId: process.env.ALPACA_KEY_ID, secretKey: process.env.ALPACA_SECRET_KEY, paper: true });
+    const end = new Date(`${fromKey}T12:00:00Z`); end.setUTCDate(end.getUTCDate() + 10);
+    const r = await c.getMultiBarsV2(['SPY', 'QQQ'], { start: fromKey, end: end.toISOString().slice(0, 10), timeframe: '1Day', feed: 'iex' });
+    const out = {};
+    for (const sym of ['SPY', 'QQQ']) out[sym] = (r.get(sym) || []).map(b => ({ d: String(b.Timestamp).slice(0, 10), c: b.ClosePrice ?? b.c }));
+    return out;
+}
+const _followTried = new Map();
+async function _followUps(evt, today, deps) {
+    const key = `${evt.type}:${evt.date}:outcome`;
+    const row = (await query(`SELECT data FROM macro_event_log WHERE key = $1`, [key])).rows[0];
+    if (!row?.data || row.data.followUp?.d3Done) return;
+    const d1 = _nextTradingDay(evt.date), d3 = _nextTradingDay(_nextTradingDay(d1));
+    if (!(today > d1 || (today === d1 && etMin(new Date()) >= 16 * 60 + 15) || deps.noWait)) return;
+    const last = _followTried.get(key) || 0;
+    if (Date.now() - last < 60 * 60 * 1000 && !deps.noWait) return;
+    _followTried.set(key, Date.now());
+    try {
+        const closes = await _dailyCloses(evt.date, deps);
+        const followUp = { ...(row.data.followUp || {}) };
+        for (const sym of ['SPY', 'QQQ']) {
+            const base = row.data.reaction?.symbols?.[sym]?.base;
+            if (!(base > 0)) continue;
+            const at = d => closes[sym]?.find(b => b.d === d)?.c;
+            const c1 = at(d1), c3 = at(d3);
+            followUp[sym] = { ...(followUp[sym] || {}),
+                ...(c1 ? { d1: { date: d1, price: r2(c1), pct: r2((c1 / base - 1) * 100) } } : {}),
+                ...(c3 ? { d3: { date: d3, price: r2(c3), pct: r2((c3 / base - 1) * 100) } } : {}) };
+        }
+        followUp.d3Done = !!followUp.SPY?.d3;
+        await query(`UPDATE macro_event_log SET data = data || $2::jsonb WHERE key = $1`, [key, JSON.stringify({ followUp })]);
+    } catch (err) {
+        logger.warn('[MacroEvent] Follow-up failed (retries)', { key, error: err.message });
     }
 }
 
@@ -650,5 +712,5 @@ async function _close(evt, deps) {
 module.exports = {
     runTick, buildPreview, buildOutcome, officialActual, expectations, history, ensureTable,
     eventsOn, referenceMonth, kalshiCode, ladder, quantile, percentileOf, verdictFromPercentile, ratePathRead, trendBreak,
-    symbolReaction, marketReaction, expectedDirection, fredDailyChange,
+    symbolReaction, marketReaction, expectedDirection, fredDailyChange, liquidity,
 };

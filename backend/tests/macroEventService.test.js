@@ -186,3 +186,43 @@ test('a failing source never breaks the preview (news / Kalshi down)', async () 
     expect(sent[0].text).not.toMatch(/What the news says/);
     expect(sent[0].text).toMatch(/Recent official prints/);
 });
+
+describe('review round 2: liquidity in the snapshot, 1-day / 3-day follow-ups', () => {
+    const withBook = PAYROLLS.map((x, i) => ({ ...x, ticker: `KXPAYROLLS-26NOV-T${x.floor_strike}`, volume_fp: String(10000 + i * 1000), open_interest_fp: String(5000 + i * 500) }));
+    const d2 = (o = {}, sent = []) => ({ ...deps(o, sent),
+        kalshi: async t => t.startsWith('KXPAYROLLS') ? (o.kalshiAfter ? SETTLED : withBook) : t.startsWith('KXU3') ? U3 : FED,
+        dailyCloses: async () => ({ SPY: [{ d: '2026-12-07', c: 707 }, { d: '2026-12-09', c: 693 }], QQQ: [{ d: '2026-12-07', c: 600 }] }) });
+
+    test('snapshot keeps timestamp, source and per-price liquidity; preview shows depth', async () => {
+        const sent = [];
+        await m.runTick(new Date('2026-12-04T13:05:00Z'), d2({}, sent));
+        const snap = mockStore.get('NFP:2026-12-04:preview_day').data;
+        expect(snap.takenAt).toBeTruthy();
+        expect(snap.exp.payrolls.source).toBe('Kalshi KXPAYROLLS-26NOV');
+        expect(snap.exp.payrolls.snapshotAt).toBeTruthy();
+        expect(snap.exp.payrolls.pts[0]).toMatchObject({ ticker: 'KXPAYROLLS-26NOV-T0', bid: 0.94, ask: 0.95, vol: 10000, oi: 5000 });
+        expect(snap.exp.payrolls.liquidity).toMatchObject({ contracts: 108000, openInterest: 54000, markets: 8 });
+        expect(sent[0].text).toMatch(/Market depth: 108,000 contracts traded, open interest 54,000/);
+    });
+
+    test('1-day and 3-day closes are measured from the release base and stored (no message)', async () => {
+        const sent = [];
+        await m.runTick(new Date('2026-12-04T13:05:00Z'), d2({}, sent));
+        await m.runTick(new Date('2026-12-04T14:40:00Z'), d2({ published: true, kalshiAfter: true }, sent));
+        await m.runTick(new Date('2026-12-09T22:00:00Z'), d2({ published: true }, sent));
+        const fu = mockStore.get('NFP:2026-12-04:outcome').data.followUp;
+        expect(fu.SPY.d1).toMatchObject({ date: '2026-12-07', pct: 1 });     // base 700 (8:25 bar) → 707
+        expect(fu.SPY.d3).toMatchObject({ date: '2026-12-09', pct: -1 });    // → 693: the first move reversed
+        expect(fu.d3Done).toBe(true);
+        expect(sent.filter(x => /follow/i.test(x.title))).toHaveLength(0);
+    });
+
+    test('match count is labelled descriptive, not proof', async () => {
+        const sent = [];
+        await m.runTick(new Date('2026-12-04T13:05:00Z'), d2({}, sent));
+        await m.runTick(new Date('2026-12-04T14:40:00Z'), d2({ published: true, kalshiAfter: true }, sent));
+        mockStore.delete('NFP:2026-12-04:preview_eve');
+        const p = await m.buildPreview({ type: 'NFP', date: '2026-12-04' }, d2({}, []));
+        expect(p.text).toMatch(/descriptive only: with this few events it is not proof of an edge/);
+    });
+});

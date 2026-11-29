@@ -100,7 +100,25 @@ if (isTradingHoliday()) {
     logger.info('[MarketCalendar] Today is a listed NYSE holiday — isMarketOpen() will return false all day');
 }
 
+/**
+ * Midnight America/New_York of the ET calendar day `time` falls on (2026-11-29). daily_bars
+ * keys one row per symbol per (symbol, timestamp); writers used different stamps for the same
+ * day (cache: midnight ET; Polygon EOD: 4 PM ET), so the EOD "update" inserted a SECOND row.
+ * Every daily-bar writer now stores this one stamp.
+ */
+function etMidnight(time) {
+    const day = new Date(time).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    for (const off of ['-05:00', '-04:00']) {
+        const d = new Date(`${day}T00:00:00${off}`);
+        const p = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: 'numeric', hour12: false }).formatToParts(d);
+        const h = +p.find(x => x.type === 'hour').value % 24, m = +p.find(x => x.type === 'minute').value;
+        if (d.toLocaleDateString('en-CA', { timeZone: 'America/New_York' }) === day && h === 0 && m === 0) return d;
+    }
+    return new Date(`${day}T00:00:00-05:00`);
+}
+
 module.exports = {
+    etMidnight,
     isMarketOpen, isTradingHoliday, isEarlyClose, marketCloseMinutesET, previousTradingDay,
     NYSE_HOLIDAYS, NYSE_EARLY_CLOSES,
 };

@@ -169,7 +169,7 @@ async function upsertBarsBatch(bars) {
             vals.push(`($${p++},$${p++},$${p++},$${p++},$${p++},$${p++},$${p++})`);
             params.push(
                 b.symbol,
-                b.timestamp instanceof Date ? b.timestamp : new Date(b.timestamp),
+                require('../utils/marketCalendar').etMidnight(b.timestamp), // one stamp per day (2026-11-29)
                 b.open   ?? b.close,
                 b.high   ?? b.close,
                 b.low    ?? b.close,
@@ -191,6 +191,27 @@ async function upsertBarsBatch(bars) {
         total += chunk.length;
     }
     return total;
+}
+
+/**
+ * Overwrite rows already stored for `dateStr` whose close differs from Polygon's official
+ * grouped daily bar. Ratios outside 0.67–1.5 are left alone (split/adjustment mismatch —
+ * the split path handles those). Returns the number of rows corrected.
+ */
+async function correctStoredRows(dateStr, groupedBars) {
+    if (!groupedBars || !groupedBars.length) return 0;
+    const { rows } = await query(
+        `SELECT symbol, close::float AS close FROM daily_bars
+          WHERE (timestamp AT TIME ZONE 'America/New_York')::date = $1`, [dateStr]);
+    const official = new Map(groupedBars.map(b => [b.symbol, b]));
+    const fixes = [];
+    for (const r of rows) {
+        const b = official.get(r.symbol);
+        if (!b || !(b.close > 0) || !(r.close > 0)) continue;
+        const q = r.close / b.close;
+        if (Math.abs(q - 1) >= 0.0005 && q > 0.67 && q < 1.5) fixes.push(b);
+    }
+    return fixes.length ? upsertBarsBatch(fixes) : 0;
 }
 
 /**
@@ -426,6 +447,19 @@ async function runEodIngestion(options = {}) {
             await runFullRefetchBatch(toFullRefetch, result);
         }
 
+        // STEP 6b (2026-11-29) — correct every already-stored row for today and the previous
+        // trading day, not just the ~600 universe stocks. ETFs (SPY!) and the ~3k other symbols
+        // only reach daily_bars through the bar cache, which used to freeze midday prices.
+        // Non-fatal: a failure here never affects the steps above.
+        try {
+            result.corrected = await correctStoredRows(tradingDate, allBars);
+            const prev = require('../utils/marketCalendar').previousTradingDay(tradingDate);
+            result.corrected += await correctStoredRows(prev, await fetchGroupedDailyBars(prev));
+            logger.info('[EOD] Stored rows corrected from official daily bars', { count: result.corrected });
+        } catch (err) {
+            logger.warn('[EOD] Stored-row correction failed (non-fatal)', { error: err.message });
+        }
+
         result.durationMs = Date.now() - startTime;
         logger.info('[EOD] Ingestion complete', {
             date:        result.date,
@@ -533,6 +567,7 @@ module.exports = {
     runEodIngestion,
     backfillNewSymbols,
     startEodScheduler,
+    correctStoredRows,
     stopEodScheduler,
     // Exposed 2026-09-07 for a one-off full-market technical screen (see
     // scripts/fullMarketScreen.js) — the existing bulk fetch, unchanged, just

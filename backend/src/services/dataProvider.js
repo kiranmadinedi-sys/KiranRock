@@ -853,6 +853,36 @@ async function withYahooFallback(method, label, ...args) {
 // ─── LOCAL DATA WAREHOUSE PROVIDER (Wrapper) ─────────────────────────────────
 // local-first strategy: serve from daily_bars when fresh, delta-fetch only
 // missing tail days, full fetch only on first encounter.
+// 2026-11-29: never cache an unfinished day. A bar fetched mid-session carries the price at
+// that moment as its "close", and the insert below is DO NOTHING, so it stayed forever —
+// 41 of 61 SPY rows Sep–Nov were midday prices (Nov 5: 762.51 vs the real 733.00). Today's
+// bar is cached only after the regular close + 15 min. Also keeps 23-hour trading
+// (overnight session from 2026-12-06) out of the cache.
+// 2026-11-29: daily_bars held two rows for many days (midnight-ET cache row + 4 PM-stamped
+// Polygon EOD row), so a 60-day request returned ~75 bars over 42 trading days and every
+// indicator saw those days twice. Collapse to one bar per ET day, keeping the fuller one
+// (larger volume = the complete session; a frozen midday cache row has a fraction of it).
+function _oneRowPerDay(rows) {
+    const byDay = new Map();
+    for (const r of rows) {
+        const day = new Date(r.time).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+        const prev = byDay.get(day);
+        if (!prev || Number(r.volume || 0) > Number(prev.volume || 0)) byDay.set(day, r);
+    }
+    return [...byDay.values()].sort((a, b) => new Date(a.time) - new Date(b.time));
+}
+
+function _isFinishedSessionBar(time, now = new Date()) {
+    const et = d => d.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    const barDay = et(new Date(time)), today = et(now);
+    if (barDay < today) return true;
+    if (barDay > today) return false;
+    const p = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: 'numeric', hour12: false }).formatToParts(now);
+    const mins = (+p.find(x => x.type === 'hour').value % 24) * 60 + +p.find(x => x.type === 'minute').value;
+    const { marketCloseMinutesET } = require('../utils/marketCalendar');
+    return mins >= marketCloseMinutesET(now) + 15;
+}
+
 const localProvider = (() => {
     const { query } = require('../config/database');
     // Use the real configured provider as the API fallback — not Yahoo by default.
@@ -869,10 +899,10 @@ const localProvider = (() => {
         if (!bars || bars.length === 0) return;
         const BATCH = 500;
         const normalized = bars
-            .filter(b => b.time && b.close != null)
+            .filter(b => b.time && b.close != null && _isFinishedSessionBar(b.time))
             .map(b => ({
                 symbol,
-                timestamp: new Date(b.time),
+                timestamp: require('../utils/marketCalendar').etMidnight(b.time),
                 open:   b.open  ?? b.close,
                 high:   b.high  ?? b.close,
                 low:    b.low   ?? b.close,
@@ -959,7 +989,7 @@ const localProvider = (() => {
         const yesterday    = new Date(Date.now() - 86400000).toISOString().split('T')[0];
 
         try {
-            const { rows } = await query(
+            let { rows } = await query(
                 `SELECT timestamp AS time,
                         open::float, high::float, low::float, close::float, volume::bigint
                  FROM daily_bars
@@ -967,6 +997,7 @@ const localProvider = (() => {
                  ORDER BY timestamp ASC`,
                 [symbol, sinceStr]
             );
+            rows = _oneRowPerDay(rows);
 
             if (rows.length >= expectedRows) {
                 const latestTs   = rows[rows.length - 1].time;
@@ -1078,6 +1109,8 @@ async function verifyPriceCrossProvider(symbol, primaryPrice, { toleranceThresho
 }
 
 module.exports = {
+    _isFinishedSessionBar,
+    _oneRowPerDay,
     // Route daily bar requests through localProvider so the 112k+ rows in daily_bars
     // are actually used. localProvider handles: cache-hit (zero API call), delta-fetch
     // (only missing tail days), and full-fetch on first encounter. Quotes, options, and

@@ -161,6 +161,24 @@ async function buyIntraday(userId, symbol, quantity, { stopLossPercent, takeProf
 }
 
 /**
+ * Average fill price of the most recent filled sell order for this symbol since the position
+ * opened (normally the broker-side stop). null when it can't be found — caller falls back.
+ */
+async function _brokerExitPrice(userId, symbol, openedAt) {
+    try {
+        const { base, headers } = await _getAuth(userId);
+        const after = new Date(openedAt || Date.now() - 86400000).toISOString();
+        const r = await axios.get(`${base}/orders`, { headers, timeout: 10000,
+            params: { status: 'closed', symbols: symbol, after, direction: 'desc', limit: 20 } });
+        const sell = (r.data || []).find(o => o.side === 'sell' && parseFloat(o.filled_qty) > 0 && o.filled_avg_price);
+        return sell ? parseFloat(sell.filled_avg_price) : null;
+    } catch (err) {
+        logger.warn('[Blitz] Could not read broker exit fill — using last quote', { userId, symbol, err: err.message });
+        return null;
+    }
+}
+
+/**
  * Market-sell to close a Blitz position. Cancels any resting stop order
  * first (mirrors brokerService.sellMarket's own pre-sell cleanup, same
  * reasoning: a resting stop still holding the shares causes Alpaca to
@@ -187,8 +205,11 @@ async function sellIntraday(userId, symbol, { exitReason, scoreAtEntry }) {
         logger.warn('[Blitz] Skipping sell — no real long position on Alpaca (already closed by a prior call)', {
             userId, symbol, exitReason
         });
+        // 2026-11-29: record the broker's real fill (usually the resting stop), not the last
+        // quote. Using the quote overstated Blitz by ~$340 (Sep–Nov: DB −$163, fills −$505).
+        const brokerExit = await _brokerExitPrice(userId, symbol, position.opened_at);
         await intradayDb.closePosition(userId, symbol, {
-            exitPrice: parseFloat(position.current_price || position.average_price) || 0,
+            exitPrice: brokerExit ?? (parseFloat(position.current_price || position.average_price) || 0),
             exitReason: `${exitReason}_stale_skip`, scoreAtEntry
         }).catch(() => {});
         return null;
@@ -236,4 +257,4 @@ async function sellIntraday(userId, symbol, { exitReason, scoreAtEntry }) {
     return trade;
 }
 
-module.exports = { buyIntraday, sellIntraday };
+module.exports = { buyIntraday, sellIntraday, _brokerExitPrice };

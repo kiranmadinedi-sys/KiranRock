@@ -842,6 +842,22 @@ function deriveStockSetupFamily({ momentum, relativeStrength, highProximity, rsi
 
 // ─── CONSECUTIVE LOSS CIRCUIT BREAKER ────────────────────────────────────────
 /**
+ * Planned liquidations are not stop-losses (2026-11-30): the owner-decided satellite wind-down
+ * sold 8 names at a loss and the daily breaker counted them as "8 stop-losses fired", halting
+ * paper entries for the day. Matched on the trades.notes text these exits are recorded with.
+ */
+const PLANNED_LIQUIDATION_SQL = `COALESCE(notes, '') ILIKE 'Satellite%'`;
+
+/** Daily-breaker alert goes out once per account per ET day; returns true the first time. */
+const _breakerAlertSent = new Map();
+function shouldSendBreakerAlert(userId, now = new Date()) {
+    const day = now.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    if (_breakerAlertSent.get(String(userId)) === day) return false;
+    _breakerAlertSent.set(String(userId), day);
+    return true;
+}
+
+/**
  * Check for consecutive losses and return a size multiplier and halt flag.
  * Rules (env-configurable fallbacks):
  *   streak >= CIRCUIT_HALT_STREAK (default 5) → halt new buys
@@ -3604,6 +3620,7 @@ async function executeAutonomousTrading(userId) {
                 WHERE user_id = $1
                   AND action = 'SELL'
                   AND trade_date >= CURRENT_DATE
+                  AND NOT (${PLANNED_LIQUIDATION_SQL})
             `, [userId]);
             const _todayStops   = parseInt(_todayStopRes.rows[0]?.cnt || 0);
             const _todayLossUsd = Math.abs(parseFloat(_todayStopRes.rows[0]?.loss_sum || 0));
@@ -3624,10 +3641,13 @@ async function executeAutonomousTrading(userId) {
             if (_todayStops >= _stopHaltThreshold || _lossHaltFired) {
                 const reason = _lossHaltFired ? _lossHaltMsg : `${_todayStops} stop-losses fired today (limit: ${_stopHaltThreshold})`;
                 logger.warn('[DailyCircuitBreaker] Halting new entries', { userId, reason });
-                alertService.sendMessage(userId,
-                    `⚠️ *Daily Circuit Breaker Triggered*\n${reason}\n` +
-                    `_No new entries until tomorrow — managing open positions only._`
-                ).catch(() => {});
+                // Once per account per ET day (2026-11-30: it re-sent every cycle — 28 copies in 3 h).
+                if (shouldSendBreakerAlert(userId)) {
+                    alertService.sendMessage(userId,
+                        `⚠️ *Daily Circuit Breaker Triggered*\n${reason}\n` +
+                        `_No new entries until tomorrow — managing open positions only._`
+                    ).catch(() => {});
+                }
                 await manageExistingPositions(userId);
                 return { success: false, message: `Daily circuit breaker: ${reason}` };
             }
@@ -6183,6 +6203,7 @@ module.exports = {
     getVixLevel,
     resetOracleCycleBudget,
     _reservePositionSlot, // also used by extendedHoursTradingService's entry loop
+    PLANNED_LIQUIDATION_SQL, shouldSendBreakerAlert, // exported for tests (2026-11-30)
     UNSCORED_BONUSES,     // read by scoreComponentValidationService's weekly report
     SKIP_REASONS,
     SKIP_REASON_FAMILIES,

@@ -1055,9 +1055,12 @@ const alpacaBroker = (() => {
 
     async function waitForFill(client, orderId, timeoutMs = 15000) {
         const deadline = Date.now() + timeoutMs;
+        // 'partially_filled' is NOT final (2026-11-30): returning on it recorded only the first
+        // slice of a sale (paper MRNA 1 of 4, AAOI 3 of 13 — 32 rows in 60 days, all paper).
+        // Keep polling until a final state or the deadline; then return the latest state.
         while (Date.now() < deadline) {
             const order = await client.getOrder(orderId);
-            if (['filled', 'partially_filled', 'canceled', 'rejected', 'expired'].includes(order.status)) {
+            if (['filled', 'canceled', 'rejected', 'expired'].includes(order.status)) {
                 return order;
             }
             await new Promise(r => setTimeout(r, 500));

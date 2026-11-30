@@ -110,14 +110,36 @@ describe('brokerService (alpaca) — records only what actually filled', () => {
         expect(result.status).toBe('new');
     });
 
-    test('sellMarket: partially filled — records only the portion that actually filled', async () => {
+    test('sellMarket: still partially filled at the deadline — records only the portion that actually filled', async () => {
         mockOrderLifecycle({ getOrderResponses: [{ status: 'partially_filled', filled_qty: '3', filled_avg_price: '50.00' }] });
         const tradesDb = require('../src/services/tradingServiceDB');
 
-        const result = await brokerService.sellMarket('user-1', 'XYZ', 10, { reason: 'test' });
+        jest.useFakeTimers({ doNotFake: ['nextTick'] });
+        const resultPromise = brokerService.sellMarket('user-1', 'XYZ', 10, { reason: 'test' });
+        await jest.advanceTimersByTimeAsync(16000);
+        const result = await resultPromise;
+        jest.useRealTimers();
 
         expect(tradesDb.executeSellOrder).toHaveBeenCalledWith('user-1', 'XYZ', 3, 'ALPACA_PAPER', 'test', 50.00, 'ord-1');
         expect(result.filledQty).toBe(3);
+    });
+
+    test('sellMarket: partial fill that completes moments later — records the FULL fill (2026-11-30 MRNA 1 of 4)', async () => {
+        mockOrderLifecycle({ getOrderResponses: [
+            { status: 'partially_filled', filled_qty: '1', filled_avg_price: '238.44' },
+            { status: 'filled', filled_qty: '4', filled_avg_price: '238.44' },
+        ] });
+        const tradesDb = require('../src/services/tradingServiceDB');
+
+        jest.useFakeTimers({ doNotFake: ['nextTick'] });
+        const resultPromise = brokerService.sellMarket('user-1', 'MRNA', 4, { reason: 'test' });
+        await jest.advanceTimersByTimeAsync(2000);
+        const result = await resultPromise;
+        jest.useRealTimers();
+
+        expect(tradesDb.executeSellOrder).toHaveBeenCalledWith('user-1', 'MRNA', 4, 'ALPACA_PAPER', 'test', 238.44, 'ord-1');
+        expect(result.filledQty).toBe(4);
+        expect(result.status).toBe('filled');
     });
 
     test('buyMarket: fully filled — records the real fill qty and passes the real fill price through', async () => {
@@ -229,7 +251,12 @@ describe('brokerService (alpaca) — buyLimitExtendedHours defers incomplete fil
         const { sharedCreateOrder } = mockOrderLifecycle({ getOrderResponses: [{ status: 'partially_filled', filled_qty: '11', filled_avg_price: '34.65' }] });
         const tradesDb = require('../src/services/tradingServiceDB');
 
-        const result = await brokerService.buyLimitExtendedHours('user-1', 'HPQ', 14, {});
+        // Still partial after the whole 15s wait (2026-11-30: partial is no longer final).
+        jest.useFakeTimers({ doNotFake: ['nextTick'] });
+        const resultPromise = brokerService.buyLimitExtendedHours('user-1', 'HPQ', 14, {});
+        await jest.advanceTimersByTimeAsync(16000);
+        const result = await resultPromise;
+        jest.useRealTimers();
 
         expect(tradesDb.executeBuyOrder).not.toHaveBeenCalled();
         // Stop-placement still attempted for the 11 confirmed shares, independent of recording.

@@ -1722,7 +1722,9 @@ function startScheduler() {
         require('./researchArchiveService').syncRecentNews().catch(() => {}); // every tick, 24/7: all-ticker news archive
         runCryptoWatchdog();               // every tick, 24/7: alert if the crypto process went silent while positions are open
         runMorningBriefing();              // 8:00 AM ET Mon-Fri: STRONG BUY pre-market alert
-        runPremarketGapBriefing();         // 8:30 AM ET Mon-Fri: gap check on tonight's setups
+        // runPremarketGapBriefing() removed from the tick (2026-12-01): assetUniverseScheduler's
+        // GAP_ALERT_CRON (8:30 ET) already sends this alert, so every weekday it went out twice
+        // (08:30 + 08:3x, since 11-18 at least). The cron job is the single sender now.
         runMorningReconciliationTick();    // 9:00 AM ET Mon-Fri: DB vs Alpaca position sync
         runMorningStopVerification();      // 9:31 AM ET Mon-Fri: ensure every position has an active stop
         runMorningDigest();                // 9:25 AM ET Mon-Fri: portfolio digest via Telegram

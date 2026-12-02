@@ -43,7 +43,8 @@ const CFG = {
     minPremiumPct: 0.6,          // mid premium as % of strike
     maxSpreadPct: 25,            // (ask − bid) as % of mid
     minPrice: 15, maxPrice: 100,
-    maxPositions: 5,
+    // 2026-12-01: dedicated options paper account (options-paper, $100K) → 10 by env.
+    maxPositions: parseInt(process.env.OPTIONS_INCOME_MAX_POSITIONS || '5', 10),
     maxCollateralEach: 10000,
     takeProfitFrac: 0.5,         // buy back when the put costs ≤ 50% of the premium received
     stopMultiple: null,          // was 3 (buy back at 3× premium) — off: stops locked in dips that recovered
@@ -66,6 +67,9 @@ function cashSecuredRoom({ cash, equity, reserved, shortProceeds = 0, bufferPct 
     return Math.max(0, cash - (reserved || 0) - (shortProceeds || 0) - equity * bufferPct / 100);
 }
 const userIds = () => (process.env.OPTIONS_INCOME_USER_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+// Accounts whose open puts are still managed (take profit / expiry / assignment) but which open no
+// new ones (2026-12-01: main paper hands options to the dedicated options-paper account).
+const manageOnlyIds = () => new Set((process.env.OPTIONS_INCOME_MANAGE_ONLY_USER_IDS || '').split(',').map(s => s.trim()).filter(Boolean));
 
 let _ready = false;
 async function ensureTable() {
@@ -561,7 +565,7 @@ async function runTick(now = new Date()) {
         try {
             await runManagement(id, now);
             const key = `${id}:${etToday(now)}`;
-            if (etMin >= 11 * 60 && etMin < closeMin - 30 && !_enteredOn.has(key)) {
+            if (etMin >= 11 * 60 && etMin < closeMin - 30 && !_enteredOn.has(key) && !manageOnlyIds().has(id)) {
                 _enteredOn.add(key);
                 const r = await runEntries(id, now);
                 if (r.opened?.length) logger.info('[OptionsIncome] Entries', { userId: id, opened: r.opened });

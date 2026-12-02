@@ -12,6 +12,7 @@ jest.mock('../src/services/userDatabaseService', () => ({
 const axios = require('axios');
 const uds = require('../src/services/userDatabaseService');
 const shadow = require('../src/services/optionsShadowService');
+const opt = require('../src/services/optionsIncomeService');
 
 describe('gradePnl', () => {
     test('take profit: premium minus buyback, per contract', () => {
@@ -73,5 +74,26 @@ describe('grade()', () => {
         uds.getUserAlpacaCredentials.mockResolvedValue({ keyId: 'k', secretKey: 's', isPaper: false });
         mockQuery.mockResolvedValue({ rows: [] });
         await expect(shadow.grade(new Date('2026-12-02T16:00:00Z'))).rejects.toThrow(/paper keys only/);
+    });
+});
+
+describe('recordEntries()', () => {
+    test('keeps checking past names with no put until the RECORDED cap (not the checked cap) is hit', async () => {
+        process.env.OPTIONS_INCOME_USER_IDS = 'paper-1';
+        process.env.OPTIONS_SHADOW_MAX_PER_DAY = '2';
+        uds.getUserAlpacaCredentials.mockResolvedValue({ keyId: 'k', secretKey: 's', isPaper: true });
+        mockQuery.mockReset();
+        mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
+        const names = Array.from({ length: 10 }, (_, i) => ({ symbol: 'S' + i, price: 50 }));
+        jest.spyOn(opt, 'candidateUnderlyings').mockResolvedValue(names);
+        // Only S5 and S7 have a put; S9 would be a third.
+        jest.spyOn(opt, 'pickPut').mockImplementation(async (_c, sym) => ['S5', 'S7', 'S9'].includes(sym)
+            ? { contract: sym + 'P', strike: 45, expiry: '2027-01-15', bid: 0.5, ask: 0.6, mid: 0.55, delta: -0.2, dte: 44 } : null);
+        jest.spyOn(opt, 'nextEarnings').mockResolvedValue(null);
+        const r = await shadow.recordEntries(new Date('2026-12-02T16:30:00Z'));
+        expect(r.recorded).toBe(2);
+        expect(opt.pickPut.mock.calls.map(c => c[1])).toEqual(['S0', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']);
+        delete process.env.OPTIONS_SHADOW_MAX_PER_DAY;
+        jest.restoreAllMocks();
     });
 });

@@ -75,8 +75,10 @@ async function recordEntries(now = new Date()) {
     const today = opt.etToday(now);
     const open = new Set((await query(`SELECT underlying FROM options_shadow WHERE status = 'open'`)).rows.map(r => r.underlying));
     let recorded = 0, tried = 0;
+    // Cap on puts RECORDED (most top-ranked names have no liquid put in range: 12-02 only 3 of the first 25 did),
+    // with a separate cap on names checked so the API calls stay bounded.
     for (const u of await opt.candidateUnderlyings()) {
-        if (tried >= MAX_PER_DAY()) break;
+        if (recorded >= MAX_PER_DAY() || tried >= MAX_PER_DAY() * 6) break;
         if (open.has(u.symbol)) continue;           // one live shadow put per underlying, like the bot
         tried++;
         let pick;

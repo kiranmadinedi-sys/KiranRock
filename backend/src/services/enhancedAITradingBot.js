@@ -1671,7 +1671,11 @@ async function analyzeStockWithAI(symbol, vixLevel, yahooFinanceInstance = null,
             // never distinguishing a genuinely declining SMA from one still rising while price
             // just dipped under it. The data was there the whole time (confirmed live: asking
             // for 260 days back returns 235) — the window was just never wide enough to reach it.
-            _timedCall('bars', _withQuoteTimeout(dataProvider.getBars(symbol, '1d', 250), []).catch(() => [])),
+            // 345 CALENDAR days (2026-12-01, owner-approved): getBars takes calendar days, not bars.
+            // 250 returned ~172 bars once the daily_bars duplicates were removed (11-29), so sma200
+            // was null for every symbol — Weinstein Stage 3/4 skip, the below-both-MAs filter and the
+            // trend-template points all went silent, and options had no candidates. 345 → ~237 bars.
+            _timedCall('bars', _withQuoteTimeout(dataProvider.getBars(symbol, '1d', 345), []).catch(() => [])),
             _timedCall('spy20', getSPY20DayReturn()),
             _timedCall('spy5', getSPY5DayReturn()),
             _timedCall('earnings', getDaysToEarnings(symbol, yahooFinanceInstance)),

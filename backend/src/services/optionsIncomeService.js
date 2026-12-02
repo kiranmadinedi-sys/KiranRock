@@ -225,7 +225,22 @@ async function candidateUnderlyings() {
         FROM daily_universe_analysis
         WHERE analysis_date = ${LATEST_DATE_SQL} AND passed_prescreen AND ai_score >= 70
         ORDER BY ai_score DESC, md5(symbol)`);
-    return r.rows.filter(x => x.price >= CFG.minPrice && x.price <= CFG.maxPrice && x.above200 === true
+    // 2026-12-01: the scan's aboveMa200 is null for every symbol since the 11-29 daily_bars repair —
+    // it asks for 250 CALENDAR days (~172 bars); duplicate rows used to pad that past 200. Fall back to
+    // a 200-bar SMA straight from daily_bars so this paper-only filter works independently of the scan.
+    const need = r.rows.filter(x => x.above200 == null && x.price >= CFG.minPrice && x.price <= CFG.maxPrice).map(x => x.symbol);
+    const above = new Map();
+    if (need.length) {
+        const s = await query(`
+            WITH c AS (SELECT symbol, close::float AS close, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY timestamp DESC) AS rn
+                         FROM daily_bars WHERE symbol = ANY($1) AND timestamp >= NOW() - INTERVAL '400 days')
+            SELECT symbol, AVG(close) FILTER (WHERE rn <= 200) AS sma, COUNT(*) FILTER (WHERE rn <= 200)::int AS n,
+                   MAX(close) FILTER (WHERE rn = 1) AS last
+              FROM c GROUP BY symbol`, [need]);
+        for (const x of s.rows) if (x.n >= 200) above.set(x.symbol, x.last >= x.sma);
+    }
+    return r.rows.filter(x => x.price >= CFG.minPrice && x.price <= CFG.maxPrice
+        && (x.above200 === true || (x.above200 == null && above.get(x.symbol) === true))
         && x.sector !== 'Unknown' && !(x.gem != null && x.gem <= -3)
         && (x.dte_earn == null || x.dte_earn > CFG.maxDte));
 }
@@ -608,4 +623,4 @@ function exitPlan(t, { mark = null, stockPrice = null } = {}) {
     return plan;
 }
 
-module.exports = { cashSecuredRoom, CFG, ymd, exitPlan, choosePut, recentVolume, atmIv, recordIvSnapshot, assignmentPnl, stepDownLimit, nextEarnings, candidateUnderlyings, runEntries, runManagement, runTick, summary, ensureTable };
+module.exports = { cashSecuredRoom, CFG, ymd, exitPlan, choosePut, pickPut, etToday, recentVolume, atmIv, recordIvSnapshot, assignmentPnl, stepDownLimit, nextEarnings, candidateUnderlyings, runEntries, runManagement, runTick, summary, ensureTable };

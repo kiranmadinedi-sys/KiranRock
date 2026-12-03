@@ -114,8 +114,13 @@ async function _analyzeWithRetry(symbol, vixLevel, regime, maxRetries = 1, liveM
 
             if (result != null) return { analysis: result, code: null, detail: null, reason: null }; // success
 
-            // analyzeStockWithAI returned null — retry with a pause
-            if (attempt < maxRetries) {
+            // analyzeStockWithAI returned null — retry with a pause, but only when a retry could
+            // change the answer. A downtrend (STRATEGY) or risk-flag (RISK) skip is decided from the
+            // same data a second later; retrying it cost 15s + a full second analysis per stock
+            // (12-02: ~50% of names in some ranges were Stage 4 once the 200-day SMA was fixed,
+            // which pushed the scan from ~12s to ~21s per stock).
+            const family = getSkipReasonFamily(lastCode);
+            if (attempt < maxRetries && family !== 'STRATEGY' && family !== 'RISK') {
                 const waitMs = 15_000;
                 console.warn(`[NightlyScan] null result for ${symbol} (${_combineReason(lastCode, lastDetail)}) — retrying in ${waitMs / 1000}s (attempt ${attempt + 1}/${maxRetries})`);
                 await new Promise(r => setTimeout(r, waitMs));

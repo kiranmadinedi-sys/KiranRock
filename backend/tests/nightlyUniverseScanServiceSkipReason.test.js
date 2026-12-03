@@ -63,6 +63,24 @@ describe('nightlyUniverseScanService — real skip-reason propagation', () => {
         return p;
     }
 
+    describe('retry policy (2026-12-03)', () => {
+        test('a downtrend (STRATEGY) skip is not retried — one analysis only', async () => {
+            analyzeStockWithAI.mockImplementation(async (s, v, y, r, l, onSkip) => { onSkip('WEINSTEIN_STAGE_4', 'x'); return null; });
+            await _runWithFakeTimers(() => rescanSymbol('CABO', 'news'));
+            expect(analyzeStockWithAI).toHaveBeenCalledTimes(1);
+        });
+        test('a risk-flag (RISK) skip is not retried', async () => {
+            analyzeStockWithAI.mockImplementation(async (s, v, y, r, l, onSkip) => { onSkip('RISK_FLAG_HARD_SKIP', 'delisting_risk'); return null; });
+            await _runWithFakeTimers(() => rescanSymbol('CAN', 'news'));
+            expect(analyzeStockWithAI).toHaveBeenCalledTimes(1);
+        });
+        test('a data failure is still retried once', async () => {
+            analyzeStockWithAI.mockImplementation(async (s, v, y, r, l, onSkip) => { onSkip('NO_QUOTE_DATA', null); return null; });
+            await _runWithFakeTimers(() => rescanSymbol('AAPL', 'news'));
+            expect(analyzeStockWithAI).toHaveBeenCalledTimes(2);
+        });
+    });
+
     describe('rescanSymbol', () => {
         test('a real skip reason from analyzeStockWithAI is surfaced, not the generic fallback', async () => {
             analyzeStockWithAI.mockImplementation(async (symbol, vix, yf, regime, liveMode, onSkip) => {

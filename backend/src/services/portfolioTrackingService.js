@@ -140,7 +140,12 @@ async function _getAlpacaData(userId, forceRefresh = false) {
                 if (lp > 0) result.stopMap[sym].targetPrice = lp;
             }
         }
-    } catch (_) { /* simulated broker or creds not configured — ignore */ }
+    } catch (_) {
+        /* simulated broker or creds not configured — ignore */
+        // 2026-12-05: remembered so a snapshot isn't saved from the DB fallback balance when a real
+        // broker account simply couldn't be reached (12-02 WiFi outage: 33 bad chart points).
+        result.readFailed = true;
+    }
 
     _alpacaCache.set(userId, result);
     return result;
@@ -523,6 +528,15 @@ const getPortfolioSummary = async (userId) => {
         // balance the moment they land on their first dashboard load (confirmed
         // 2026-07-15: a new user's very first snapshot showed the shared paper account's
         // $98,729.11 before their real $1,000 account was even attached).
+        // Broker unreachable (2026-12-05): the figures above then come from the app's own DB balance,
+        // which can be weeks old — on 12-02 (WiFi outage) that saved kmadined at $14,534 vs a real
+        // ~$10,980 and options-paper at $0, and the median guard can't catch a value repeated 8 times.
+        // The page still shows the fallback figure this request; it just isn't written to the chart.
+        if (!skipSnapshotSave && !brokerService.isSimulated && alpacaData.readFailed) {
+            skipSnapshotSave = true;
+            console.warn(`[PortfolioTracking] Skipping snapshot save for user ${userId} — broker account couldn't be read, would save the DB fallback balance`);
+        }
+
         if (!skipSnapshotSave && !brokerService.isSimulated) {
             try {
                 const creds = await userDb.getUserAlpacaCredentials(userId);

@@ -64,6 +64,58 @@ function _isErrorLikeCategory(category) {
 const BATCH_SIZE     = 1;
 const BATCH_DELAY_MS = 10_000;
 
+// ── Internet-outage pause (2026-12-05, owner-approved) ─────────────────────────────
+// WiFi drops kept breaking the scan: 12-02 an outage (4:36–11:37 PM ET) turned 796 stocks
+// into NO_QUOTE/ENOTFOUND failures that needed a manual rescan; 12-04 one hit right at the
+// scan's start. Now each stock first checks that DNS works; if not, the scan pauses (checks
+// every minute) and carries on with the SAME stock once the connection is back. A stock that
+// fails for a data/system reason is re-checked the same way, and re-analyzed once if the
+// internet was down. Scores are untouched — only when a stock gets analyzed changes.
+// A direct DNS query (not the OS lookup) so a cached answer can't hide an outage.
+const _net = {
+    hosts: ['data.alpaca.markets', 'api.polygon.io'],
+    pollMs: 60_000,
+    maxWaitMs: 3 * 60 * 60 * 1000, // after 3h continue anyway (rows then fail as before)
+    async isUp() {
+        if (process.env.NODE_ENV === 'test') return true; // tests replace this function
+        const resolver = new (require('dns').promises.Resolver)({ timeout: 3000, tries: 2 });
+        for (const h of this.hosts) {
+            try { await resolver.resolve4(h); return true; } catch (_) { /* try the next host */ }
+        }
+        return false;
+    },
+};
+
+/** Returns at once when the internet is up; otherwise waits until it is (or maxWaitMs). */
+async function _waitForNetwork(symbol) {
+    if (await _net.isUp()) return true;
+    const t0 = Date.now();
+    console.warn(`[NightlyScan] Internet looks down at ${symbol} — pausing the scan until it's back (checking every ${_net.pollMs / 1000}s)`);
+    while (Date.now() - t0 < _net.maxWaitMs) {
+        await new Promise(r => setTimeout(r, _net.pollMs));
+        if (await _net.isUp()) {
+            console.log(`[NightlyScan] Internet back after ${((Date.now() - t0) / 60000).toFixed(1)} min — resuming at ${symbol}`);
+            return true;
+        }
+    }
+    console.warn(`[NightlyScan] Internet still down after ${_net.maxWaitMs / 60000} min — continuing anyway`);
+    return false;
+}
+
+/** _analyzeWithRetry, but a stock is never marked failed just because the internet was down. */
+async function _analyzeNetworkAware(symbol, vixLevel, regime) {
+    await _waitForNetwork(symbol);
+    let res = await _analyzeWithRetry(symbol, vixLevel, regime);
+    if (!res.analysis) {
+        const family = getSkipReasonFamily(res.code);
+        if (family !== 'STRATEGY' && family !== 'RISK' && !(await _net.isUp())) {
+            await _waitForNetwork(symbol);
+            res = await _analyzeWithRetry(symbol, vixLevel, regime);
+        }
+    }
+    return res;
+}
+
 let _scanRunning = false;
 let _scanStartTime = null; // exposed via getScanStartTime() — see enhancedAIScheduler.js's runScanHealthCheck for why
 // 2026-10-01: the actual analysis_date a run is writing under — set once per run (like
@@ -511,7 +563,7 @@ async function runNightlyUniverseScan(opts = {}) {
                     if (isNewTicker) newTickers.push(stock.symbol);
 
                     try {
-                        const { analysis, reason, code, detail } = await _analyzeWithRetry(stock.symbol, vixLevel, regime);
+                        const { analysis, reason, code, detail } = await _analyzeNetworkAware(stock.symbol, vixLevel, regime);
 
                         if (!analysis) {
                             await _upsert(stock.symbol, today, null, false, reason || 'analyzeStockWithAI returned null', { code, detail });
@@ -815,7 +867,7 @@ async function rescanFailedSymbols(date, symbols) {
     for (let i = 0; i < symbols.length; i++) {
         const symbol = symbols[i];
         try {
-            const { analysis, reason, code, detail } = await _analyzeWithRetry(symbol, vixLevel, regime);
+            const { analysis, reason, code, detail } = await _analyzeNetworkAware(symbol, vixLevel, regime);
             if (!analysis) {
                 await _upsert(symbol, date, null, false, reason ? `${reason} (rescan)` : 'analyzeStockWithAI returned null (rescan)', { code, detail });
                 stillFailed++;
@@ -887,4 +939,4 @@ function formatSkipReasonBreakdown({ date, total, byCode, byFamily }) {
     return lines.join('\n');
 }
 
-module.exports = { runNightlyUniverseScan, rescanSymbol, rescanFailedSymbols, isScanRunning, getScanStartTime, getScanTargetDate, getSkipReasonBreakdown, formatSkipReasonBreakdown, _isErrorLikeCategory, _isNonTradingDayET };
+module.exports = { _net, runNightlyUniverseScan, rescanSymbol, rescanFailedSymbols, isScanRunning, getScanStartTime, getScanTargetDate, getSkipReasonBreakdown, formatSkipReasonBreakdown, _isErrorLikeCategory, _isNonTradingDayET };

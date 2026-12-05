@@ -134,5 +134,29 @@ describe('portfolioTrackingService - cash-deviation guard (2026-09-21)', () => {
 
             expect(tg.sendMessage).toHaveBeenCalledWith(otherUserId, expect.stringContaining('Portfolio Data Guard'));
         });
+
+        // 2026-12-02 WiFi outage: Alpaca unreachable → the DB balance ($14,534.22, weeks old) was used and
+        // saved 8 times; history already held that value, so the median guard saw nothing wrong.
+        test('broker unreachable → no snapshot saved from the DB fallback balance', async () => {
+            const { savePortfolioSnapshot } = require('../src/services/portfolioSnapshotService');
+            const uid = 'outage-user-id';
+            baseMocks({ alpacaCash: 5475.43, recentSnapshots: cleanHistory(), forUserId: uid });
+            brokerService.getAccountInfo.mockRejectedValue(new Error('getaddrinfo ENOTFOUND api.alpaca.markets'));
+
+            const res = await getPortfolioSummary(uid);
+
+            expect(savePortfolioSnapshot).not.toHaveBeenCalled();
+            expect(res).toBeTruthy(); // the page still gets its figures
+        });
+
+        test('broker reachable → snapshot saved as before', async () => {
+            const { savePortfolioSnapshot } = require('../src/services/portfolioSnapshotService');
+            const uid = 'healthy-user-id';
+            baseMocks({ alpacaCash: 5475.43, recentSnapshots: cleanHistory(), forUserId: uid });
+
+            await getPortfolioSummary(uid);
+
+            expect(savePortfolioSnapshot).toHaveBeenCalledTimes(1);
+        });
     });
 });

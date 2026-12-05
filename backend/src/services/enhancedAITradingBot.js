@@ -1691,7 +1691,9 @@ async function analyzeStockWithAI(symbol, vixLevel, yahooFinanceInstance = null,
             _timedCall('shortInt', SHORT_INTEREST_ENABLED ? getShortInterestData(symbol).catch(() => null) : Promise.resolve(null)),
         ]);
         _stepTimes.dataGatherMs = Date.now() - _tDataStart;
-        if (_stepTimes.dataGatherMs > 15000) logger.info('[Timing] slow data gather', { symbol, totalMs: _stepTimes.dataGatherMs, callMs: _callMs });
+        // 15s → 6s (2026-12-05, log only): the nightly scan's median gather rose from ~0.8s to ~3.9s
+        // on 12-03/04 while the same calls run standalone in <1s; this shows which call waits.
+        if (_stepTimes.dataGatherMs > 6000) logger.info('[Timing] slow data gather', { symbol, totalMs: _stepTimes.dataGatherMs, callMs: _callMs });
 
         if (!quote || !quote.price) {
             if (onSkip) onSkip(SKIP_REASONS.NO_QUOTE_DATA, null);

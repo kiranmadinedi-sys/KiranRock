@@ -145,6 +145,51 @@ describe('nightlyUniverseScanService — real skip-reason propagation', () => {
         });
     });
 
+    describe('internet-outage pause (2026-12-05)', () => {
+        const svc = require('../src/services/nightlyUniverseScanService');
+        const realIsUp = svc._net.isUp;
+        afterEach(() => { svc._net.isUp = realIsUp; });
+
+        test('internet down before a stock → waits, then analyzes it once the connection is back', async () => {
+            const states = [false, false, true, true]; // down at start, still down after 1 min, back after 2 min
+            svc._net.isUp = jest.fn(async () => (states.length ? states.shift() : true));
+            analyzeStockWithAI.mockResolvedValue({ aiScore: 80, recommendation: 'STRONG BUY' });
+            const result = await _runWithFakeTimers(() => rescanFailedSymbols('2026-12-04', ['AAPL']));
+            expect(result.analyzed).toBe(1);
+            expect(analyzeStockWithAI).toHaveBeenCalledTimes(1); // nothing analyzed while offline
+            expect(svc._net.isUp).toHaveBeenCalledTimes(3);
+        });
+
+        test('a data failure while the internet dropped → waits and re-analyzes instead of writing a failure', async () => {
+            // up at the pre-check, down when the failure is examined, then back
+            const states = [true, false, false, true];
+            svc._net.isUp = jest.fn(async () => (states.length ? states.shift() : true));
+            analyzeStockWithAI
+                .mockImplementationOnce(async (s, v, y, r, l, onSkip) => { onSkip('NO_QUOTE_DATA', null); return null; })
+                .mockImplementationOnce(async (s, v, y, r, l, onSkip) => { onSkip('NO_QUOTE_DATA', null); return null; })
+                .mockResolvedValue({ aiScore: 72, recommendation: 'BUY' });
+            const result = await _runWithFakeTimers(() => rescanFailedSymbols('2026-12-04', ['MSFT']));
+            expect(result.analyzed).toBe(1);
+            expect(result.stillFailed).toBe(0);
+        });
+
+        test('a downtrend skip never triggers a network check or a second pass', async () => {
+            svc._net.isUp = jest.fn(async () => true);
+            analyzeStockWithAI.mockImplementation(async (s, v, y, r, l, onSkip) => { onSkip('WEINSTEIN_STAGE_4', 'x'); return null; });
+            await _runWithFakeTimers(() => rescanFailedSymbols('2026-12-04', ['CABO']));
+            expect(analyzeStockWithAI).toHaveBeenCalledTimes(1);
+            expect(svc._net.isUp).toHaveBeenCalledTimes(1); // the pre-check only
+        });
+
+        test('a data failure with the internet up is written as a failure as before', async () => {
+            svc._net.isUp = jest.fn(async () => true);
+            analyzeStockWithAI.mockImplementation(async (s, v, y, r, l, onSkip) => { onSkip('NO_QUOTE_DATA', null); return null; });
+            const result = await _runWithFakeTimers(() => rescanFailedSymbols('2026-12-04', ['XYZ']));
+            expect(result.stillFailed).toBe(1);
+            expect(analyzeStockWithAI).toHaveBeenCalledTimes(2); // the existing single retry only
+        });
+    });
+
     describe('getSkipReasonBreakdown', () => {
         test('groups stored skip codes by exact code and by family', async () => {
             const { getSkipReasonBreakdown } = require('../src/services/nightlyUniverseScanService');

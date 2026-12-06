@@ -15,45 +15,81 @@ const { query } = require('../config/database');
 const { logger } = require('../utils/logger');
 const marketRegimeService = require('./marketRegimeService');
 
-async function captureDailySnapshot() {
-    const today = new Date().toISOString().slice(0, 10);
+const etToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+
+/**
+ * Capture one finished nightly scan into market_review_snapshots.
+ *
+ * Fixed 2026-12-05: this used to capture rows stamped with TODAY's date at 4:25 PM ET, but the
+ * nightly scan for today starts at ~4:20 PM ET and runs until the next morning (alphabetical
+ * order). So it captured only the first few minutes of tonight's scan: ~400-770 A-C stocks
+ * while the scan ran ahead (Oct), and just 3-29 after the Nov clock change. Every score study
+ * built on this table (weekly component validation, market study) was reading the A-C stocks.
+ * Now it captures the latest scan that has FINISHED (analysis_date < today, ET), i.e. last
+ * night's full scan.
+ *
+ * scanDate: which scan to capture (default: latest analysis_date before today ET).
+ * tradeDay: the day trades from that scan happen (default: today) — sets was_traded and
+ *           blocked_reason. Regime comes from the scan row; the live regime is the fallback.
+ */
+async function captureDailySnapshot({ scanDate = null, tradeDay = null, liveRegime = true } = {}) {
+    const today = etToday();
+    if (!scanDate) {
+        const last = await query(`SELECT MAX(analysis_date)::text AS d FROM daily_universe_analysis WHERE analysis_date < $1::date`, [today]);
+        scanDate = last.rows[0]?.d || null;
+    }
+    if (!scanDate) {
+        logger.warn('[MarketReview] No finished scan found — skipping capture', { today });
+        return { captured: 0 };
+    }
+    tradeDay = tradeDay || today;
 
     const scanRows = await query(`
-        SELECT symbol, ai_score, recommendation, sector, setup_family, tier, metadata->>'price' AS price
+        SELECT symbol, ai_score, recommendation, sector, setup_family, tier, regime, metadata->>'price' AS price
         FROM daily_universe_analysis
         WHERE analysis_date::date = $1::date
-    `, [today]);
+    `, [scanDate]);
 
     if (scanRows.rows.length === 0) {
-        logger.warn('[MarketReview] No scan rows found for today — skipping capture', { today });
+        logger.warn('[MarketReview] No scan rows found — skipping capture', { scanDate });
         return { captured: 0 };
     }
 
-    const tradedRes = await query(`SELECT DISTINCT symbol FROM trades WHERE trade_date::date = $1::date`, [today]);
+    const tradedRes = await query(`SELECT DISTINCT symbol FROM trades WHERE trade_date::date = $1::date AND action = 'BUY'`, [tradeDay]);
     const tradedSymbols = new Set(tradedRes.rows.map(r => r.symbol));
 
-    // Per-symbol gate rejections recorded live by the buy loop today (shadow-portfolio groundwork).
-    const rejectionRes = await query(`SELECT symbol, reason FROM trade_rejection_log WHERE rejection_date = $1::date`, [today]);
+    // Per-symbol gate rejections recorded live by the buy loop on the trade day.
+    const rejectionRes = await query(`SELECT symbol, reason FROM trade_rejection_log WHERE rejection_date = $1::date`, [tradeDay]);
     const rejectionBySymbol = new Map(rejectionRes.rows.map(r => [r.symbol, r.reason]));
 
-    // Regime is a market-wide state, not per-ticker — one lookup covers the whole day's snapshot.
-    let regimeLabel = null;
-    try {
-        const regimeData = await marketRegimeService.getMarketRegime();
-        regimeLabel = regimeData?.regimeType || regimeData?.regime || null;
-    } catch (_regimeErr) {
-        logger.warn('[MarketReview] Regime lookup failed — capturing without it', { error: _regimeErr.message });
+    let fallbackRegime = null;
+    if (liveRegime) {
+        try {
+            const regimeData = await marketRegimeService.getMarketRegime();
+            fallbackRegime = regimeData?.regimeType || regimeData?.regime || null;
+        } catch (_regimeErr) {
+            logger.warn('[MarketReview] Regime lookup failed — capturing without it', { error: _regimeErr.message });
+        }
     }
 
+    // Multi-row inserts (a full scan is ~3,000 rows).
     let captured = 0;
-    for (const row of scanRows.rows) {
-        const price = row.price != null ? parseFloat(row.price) : null;
-        const blockedReason = rejectionBySymbol.get(row.symbol) || null;
+    const CHUNK = 500;
+    for (let i = 0; i < scanRows.rows.length; i += CHUNK) {
+        const chunk = scanRows.rows.slice(i, i + CHUNK);
+        const values = [], params = [];
+        chunk.forEach((row, j) => {
+            const b = j * 11;
+            values.push(`($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11})`);
+            params.push(scanDate, row.symbol, row.ai_score, row.recommendation, row.sector, row.setup_family, row.tier,
+                row.regime || fallbackRegime, row.price != null ? parseFloat(row.price) : null,
+                tradedSymbols.has(row.symbol), rejectionBySymbol.get(row.symbol) || null);
+        });
         try {
             await query(`
                 INSERT INTO market_review_snapshots
                     (scan_date, symbol, ai_score, recommendation, sector, setup_family, tier, regime, price_at_scan, was_traded, blocked_reason)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                VALUES ${values.join(',')}
                 ON CONFLICT (scan_date, symbol) DO UPDATE SET
                     ai_score       = EXCLUDED.ai_score,
                     recommendation = EXCLUDED.recommendation,
@@ -61,15 +97,39 @@ async function captureDailySnapshot() {
                     was_traded     = EXCLUDED.was_traded,
                     blocked_reason = EXCLUDED.blocked_reason,
                     updated_at     = NOW()
-            `, [today, row.symbol, row.ai_score, row.recommendation, row.sector, row.setup_family, row.tier, regimeLabel, price, tradedSymbols.has(row.symbol), blockedReason]);
-            captured++;
+            `, params);
+            captured += chunk.length;
         } catch (err) {
-            logger.warn('[MarketReview] Failed to capture snapshot row', { symbol: row.symbol, error: err.message });
+            logger.warn('[MarketReview] Failed to capture snapshot chunk', { scanDate, from: i, error: err.message });
         }
     }
 
-    logger.info('[MarketReview] Daily snapshot captured', { date: today, captured, traded: tradedSymbols.size, regime: regimeLabel });
-    return { captured };
+    logger.info('[MarketReview] Daily snapshot captured', { scanDate, tradeDay, captured, traded: tradedSymbols.size, regime: fallbackRegime });
+    return { captured, scanDate };
+}
+
+/**
+ * One-off / self-healing: capture every finished scan whose snapshot holds fewer than 80% of
+ * its rows (all days the old 4:25 PM timing cut short). tradeDay = the next scan date (scans run
+ * each trading day), or today for the latest one. Returns per-day counts.
+ */
+async function backfillMissedSnapshots() {
+    const today = etToday();
+    const res = await query(`
+        SELECT a.d, a.n, COALESCE(s.n, 0) AS sn FROM
+          (SELECT analysis_date::text AS d, COUNT(*) AS n FROM daily_universe_analysis WHERE analysis_date < $1::date GROUP BY 1) a
+          LEFT JOIN (SELECT scan_date::date::text AS d, COUNT(*) AS n FROM market_review_snapshots GROUP BY 1) s ON s.d = a.d
+        ORDER BY a.d`, [today]);
+    const days = res.rows;
+    const out = [];
+    for (let i = 0; i < days.length; i++) {
+        if (Number(days[i].sn) >= 0.8 * Number(days[i].n)) continue;
+        const tradeDay = days[i + 1]?.d || today;
+        const r = await captureDailySnapshot({ scanDate: days[i].d, tradeDay, liveRegime: false });
+        out.push({ scanDate: days[i].d, before: Number(days[i].sn), captured: r.captured });
+    }
+    logger.info('[MarketReview] Missed-snapshot backfill complete', { days: out.length });
+    return out;
 }
 
 // Forward returns are measured from base_close — the last daily close on or before
@@ -173,4 +233,4 @@ async function runDailyMarketReview() {
     return { ...captureResult, ...backfillResult };
 }
 
-module.exports = { captureDailySnapshot, backfillForwardReturns, runDailyMarketReview };
+module.exports = { captureDailySnapshot, backfillMissedSnapshots, backfillForwardReturns, runDailyMarketReview };

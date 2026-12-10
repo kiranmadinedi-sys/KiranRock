@@ -1203,7 +1203,8 @@ async function runNightlyScanTrigger() {
     const isResume = todayCount > 0;
     console.log(`[NightlyScanTrigger] ${isResume ? `Resuming (${todayCount} done, ${completeThreshold - todayCount}+ remaining of ~${targetSize || '?'})` : 'Starting'} nightly scan for ${scanDay}`);
 
-    nightlyScanSvc.runNightlyUniverseScan({ missingOnly: isResume })
+    // scanDate: finish scanDay's scan, not a new one under today's date (2026-12-09 reboot).
+    nightlyScanSvc.runNightlyUniverseScan({ missingOnly: isResume, scanDate: scanDay })
         .then(r => {
             if (!r) return;
             console.log(`[NightlyScanTrigger] Run finished: +${r.analyzed} analyzed, ${r.passed} passed, ${r.failed} failed in ${r.elapsedMin}min`);

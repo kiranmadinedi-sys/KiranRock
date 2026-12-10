@@ -78,7 +78,7 @@ describe('enhancedAIScheduler — dynamic scan-completion threshold', () => {
             await runNightlyScanTrigger();
 
             // 1,156 < 90% of 2,390 (2,151) -> must still be treated as incomplete and relaunch.
-            expect(nightlyScanSvc.runNightlyUniverseScan).toHaveBeenCalledWith({ missingOnly: true });
+            expect(nightlyScanSvc.runNightlyUniverseScan).toHaveBeenCalledWith(expect.objectContaining({ missingOnly: true }));
         });
 
         test('correctly recognizes completion once past 90% of the REAL target size', async () => {

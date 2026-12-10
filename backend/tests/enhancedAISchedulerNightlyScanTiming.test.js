@@ -124,7 +124,7 @@ describe('enhancedAIScheduler — nightly scan no longer waits for midnight to s
             // Must launch fresh for Oct 2 — this is the exact case that used to stay
             // blocked (old behavior: _scanCompletedDate wrongly held '2026-10-02' from
             // step 1, matching today's etDate and silently skipping the whole evening).
-            expect(nightlyScanSvc.runNightlyUniverseScan).toHaveBeenCalledWith({ missingOnly: false });
+            expect(nightlyScanSvc.runNightlyUniverseScan).toHaveBeenCalledWith({ missingOnly: false, scanDate: '2026-10-02' });
         });
     });
 

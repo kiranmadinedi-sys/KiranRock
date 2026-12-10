@@ -48,7 +48,8 @@ describe('morning catch-up checks the previous trading day\'s scan', () => {
     test('an incomplete evening scan still gets caught up before the open', async () => {
         db({ scanRows: 900, target: 2636 });
         await runMorningCatchupScan();
-        expect(nightlyScanSvc.runNightlyUniverseScan).toHaveBeenCalledWith({ missingOnly: false });
+        // Resumes LAST EVENING's rows under last evening's date, not a fresh scan stamped today (2026-12-09 reboot).
+        expect(nightlyScanSvc.runNightlyUniverseScan).toHaveBeenCalledWith({ missingOnly: true, scanDate: '2026-10-07' });
     });
 
     test('Monday morning checks Friday\'s scan', async () => {

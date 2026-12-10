@@ -356,9 +356,12 @@ function getScanTargetDate() { return _lastScanTargetDate; }
  * Main entry point — call from scheduler or standalone script.
  * Safe to call concurrently: skips if a scan is already in progress.
  *
- * @param {{ missingOnly?: boolean }} opts
- *   missingOnly=true  → skip symbols already stored for today (resume after crash)
+ * @param {{ missingOnly?: boolean, scanDate?: string }} opts
+ *   missingOnly=true  → skip symbols already stored for the scan date (resume after crash)
  *   missingOnly=false → full scan of entire universe (default)
+ *   scanDate='YYYY-MM-DD' → finish THAT evening's scan (rows, done-set and HERMES list all
+ *     use this date). Callers that resume the previous evening's scan after midnight must
+ *     pass it; without it the run uses today's ET date.
  * @returns {{ analyzed, passed, filtered, failed, date, elapsedMin }}
  */
 async function runNightlyUniverseScan(opts = {}) {
@@ -391,7 +394,12 @@ async function runNightlyUniverseScan(opts = {}) {
     _scanRunning = true;
     const startTime = Date.now();
     _scanStartTime = startTime;
-    const today     = _todayET();
+    // 2026-12-09: a Windows Update reboot at 03:29 CT killed Dec 8's scan 2,608/~2,618 done.
+    // The trigger resumed "Dec 8" but this function used _todayET() (Dec 9): 0 done rows, no
+    // HERMES list for Dec 9 -> 3 h HERMES rebuild + a full 3,085-symbol rescan that ran 14 h
+    // into the trading day. Resumes now pass the date they are finishing.
+    const _validScanDate = typeof opts.scanDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(opts.scanDate);
+    const today     = _validScanDate ? opts.scanDate : _todayET();
     // A run launched in the 00:00-09:25 ET early-morning segment is always finishing the
     // PREVIOUS evening's delayed work (the scheduler's 4:15 PM-midnight window that
     // overran past midnight), not starting a fresh one for today — even though its rows
@@ -400,7 +408,8 @@ async function runNightlyUniverseScan(opts = {}) {
     // _lastScanTargetDate exists purely so enhancedAIScheduler.js's trigger can tell which
     // evening's obligation this run satisfies, so that evening's completion doesn't
     // incorrectly block TODAY's own 4:15 PM launch later tonight.
-    _lastScanTargetDate = _etHourNow() < 16 ? _addDaysToDateString(today, -1) : today;
+    _lastScanTargetDate = _validScanDate ? today
+        : (_etHourNow() < 16 ? _addDaysToDateString(today, -1) : today);
 
     console.log(`[NightlyScan] ── ${opts.missingOnly ? 'Resuming' : 'Starting'} nightly universe scan for ${today} ──`);
 

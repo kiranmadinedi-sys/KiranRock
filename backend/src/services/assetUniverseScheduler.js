@@ -267,17 +267,14 @@ async function runMorningCatchupScan() {
         logger.info('[AssetUniverseScheduler] Morning catch-up: last evening\'s scan incomplete — scanning before the open', {
             scanDay, done: scanDayCount, threshold, date: todayET
         });
-        const todayCount = parseInt((await query(
-            `SELECT COUNT(*) AS cnt FROM daily_universe_analysis WHERE analysis_date = $1::date`, [todayET]
-        )).rows[0]?.cnt ?? 0, 10);
-
         const nightlyScanSvc = require('./nightlyUniverseScanService');
         if (nightlyScanSvc.isScanRunning()) {
             logger.info('[AssetUniverseScheduler] Morning catch-up: scan already running, skipping');
             return;
         }
-        // missingOnly=true if partial data exists for today, full scan if starting fresh
-        nightlyScanSvc.runNightlyUniverseScan({ missingOnly: todayCount > 0 })
+        // Finish last evening's scan (scanDay), resuming its own rows. It used to count and
+        // stamp TODAY's rows, so an almost-finished scan restarted from zero (2026-12-09).
+        nightlyScanSvc.runNightlyUniverseScan({ missingOnly: scanDayCount > 0, scanDate: scanDay })
             .then(r => r && logger.info('[AssetUniverseScheduler] Morning catch-up done', {
                 analyzed: r.analyzed, passed: r.passed, failed: r.failed, elapsedMin: r.elapsedMin
             }))

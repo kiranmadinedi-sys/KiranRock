@@ -128,6 +128,9 @@ async function checkVix() {
         const raw = await dataProvider.getQuote('^VIX');
         vix = raw?.price ?? raw?.regularMarketPrice;
         if (!vix || typeof vix !== 'number') return;
+        // Yesterday's close (FRED fallback) says nothing about a spike happening now; its
+        // once-a-day step would read as one. Levels still apply via getVixLevel/regime.
+        if (raw.delayed) return;
     } catch (err) {
         logger.warn('[VIXMonitor] VIX fetch failed', { error: err.message });
         return;

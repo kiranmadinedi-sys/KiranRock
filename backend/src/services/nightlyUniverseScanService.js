@@ -476,13 +476,13 @@ async function runNightlyUniverseScan(opts = {}) {
             console.log(`[NightlyScan] HERMES build already completed today (${completedSymbols.length} qualified symbols) — resuming from hermes_symbol_log, skipping a full rebuild`);
             fullUniverse = completedSymbols.filter(s => s.tier !== 1).map(s => ({ symbol: s.symbol, isETF: false }));
             [vixLevel, regime] = await Promise.all([
-                _timeout(getVixLevel(), 15000, 15),
+                _timeout(getVixLevel(), 30000, 20),
                 _timeout(marketRegimeService.getMarketRegime(), 15000, null)
             ]);
         } else {
             [fullUniverse, vixLevel, regime] = await Promise.all([
                 _timeout(marketScreenerService.getStockUniverse(), 3 * 60 * 60 * 1000, []),
-                _timeout(getVixLevel(), 15000, 15),                          // fallback VIX=15 if Yahoo hangs
+                _timeout(getVixLevel(), 30000, 20),                          // fallback VIX=20 (neutral) if every source hangs
                 _timeout(marketRegimeService.getMarketRegime(), 15000, null) // fallback regime=null → NEUTRAL
             ]);
             // getStockUniverse() returns only the top HERMES_MAX_STOCKS (1000), while the resume
@@ -815,7 +815,7 @@ async function runNightlyUniverseScan(opts = {}) {
 async function rescanSymbol(symbol, reason = 'news') {
     const today = _todayET();
     try {
-        const vixLevel = await getVixLevel().catch(() => 15);
+        const vixLevel = await getVixLevel().catch(() => 20);
         // liveMode: this runs during market hours, so use the fast model on the live
         // queue — the 27B here loaded 18 GB mid-session and timed out (JPM, 2026-11-02).
         const { analysis, reason: skipReason } = await _analyzeWithRetry(symbol, vixLevel, null, 1, true);
@@ -881,7 +881,7 @@ async function rescanSymbol(symbol, reason = 'news') {
  * the exact rate-limit cascade that caused the original failures.
  */
 async function rescanFailedSymbols(date, symbols) {
-    const vixLevel = await getVixLevel().catch(() => 15);
+    const vixLevel = await getVixLevel().catch(() => 20);
     const regime   = await marketRegimeService.getMarketRegime().catch(() => null);
     let analyzed = 0, passed = 0, filtered = 0, stillFailed = 0;
     const results = [];

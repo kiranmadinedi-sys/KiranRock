@@ -511,6 +511,20 @@ async function checkExternalServices() {
 }
 
 /**
+ * Check M — is the VIX reading live? (2026-12-10: no real VIX for 13 trading days, unnoticed.)
+ * Returns a message, or null when live.
+ */
+async function checkLiveVix(getQuote = (s) => require('./dataProvider').getQuote(s)) {
+    try {
+        const q = await getQuote('^VIX');
+        if (!q?.delayed) return null;
+        return `Live VIX is unavailable. The bot is using the last official close: *${q.price}* (${q.asOf}). A jump in fear during today's session won't be seen until tomorrow.`;
+    } catch (_) {
+        return 'VIX is unavailable from every source. The bot is assuming a neutral 20, so the rule that stops buying on high VIX cannot trigger.';
+    }
+}
+
+/**
  * Check I — Regime blocking all new entries (CHOPPY/PANIC). This gate sits in
  * enhancedAITradingBot.js *before* any per-stock scanning happens, so it never reaches
  * alertNoOpportunities/alertEdgeGateBlocked — a choppy day was previously completely
@@ -625,6 +639,10 @@ async function runHealthCheck() {
         if (isMarketOpen()) {
             const activeUserIds = await getActiveTradingUserIds();
 
+            // M — live VIX missing (one note per day)
+            const vixIssue = await checkLiveVix();
+            if (vixIssue) await alert(`vix_not_live_${etDateStr}`, `📉 *KiranRock VIX* [${nowCDT()} CDT]\n\n${vixIssue}`, KMADINED, ONE_DAY_MS);
+
             // J — DB pool saturation check (system-wide, not per-user)
             const poolIssue = checkDbPool();
             if (poolIssue) issues.push({ key: 'db_pool_saturation', msg: poolIssue });
@@ -724,4 +742,4 @@ function stopSystemHealthMonitor() {
     }
 }
 
-module.exports = { startSystemHealthMonitor, stopSystemHealthMonitor, checkAndFixStops, upgradeTrailingStops, checkExternalServices, _serviceProblem };
+module.exports = { startSystemHealthMonitor, stopSystemHealthMonitor, checkAndFixStops, upgradeTrailingStops, checkExternalServices, checkLiveVix, _serviceProblem };

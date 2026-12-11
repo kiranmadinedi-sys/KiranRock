@@ -720,12 +720,51 @@ async function _getVixFromPolygon() {
     };
 }
 
+// ── VIX source 4: last official close from FRED (2026-12-10) ─────────────────
+// CBOE's endpoint has returned 403 since 2026-11-21 and Yahoo 429s, so from 11-23 every VIX
+// read failed and the bot silently assumed a calm 15 (real closes were 18–28): scores ran 2–7
+// points high and the max-VIX rule could not fire. The close is up to a day old — marked
+// `delayed` so intraday consumers (vixSpikeMonitor) can ignore it.
+const VIX_CLOSE_MAX_AGE_DAYS = 7;
+const VIX_CLOSE_TTL = 30 * 60 * 1000;
+let _vixClose = null; // { data, ts }
+async function _getVixFromFRED(now = Date.now()) {
+    const tooOld = (d) => (now - new Date(`${d}T00:00:00Z`).getTime()) / 86400000 > VIX_CLOSE_MAX_AGE_DAYS;
+    if (_vixClose && now - _vixClose.ts < VIX_CLOSE_TTL) return _vixClose.data;
+    try {
+        if (!process.env.FRED_API_KEY) throw new Error('FRED VIX: no API key');
+        const resp = await require('axios').get('https://api.stlouisfed.org/fred/series/observations', {
+            params: { series_id: 'VIXCLS', api_key: process.env.FRED_API_KEY, file_type: 'json', sort_order: 'desc', limit: 10 },
+            timeout: 5000
+        });
+        const obs = (resp.data?.observations || []).find(o => parseFloat(o.value) > 0); // holidays are "."
+        if (!obs || tooOld(obs.date)) throw new Error('FRED VIX: no recent close');
+        const data = {
+            symbol: '^VIX', price: parseFloat(obs.value), change: 0, changePercent: 0,
+            volume: 0, avgVolume: 0, marketCap: 0, high52w: null, low52w: null,
+            delayed: true, asOf: obs.date
+        };
+        _vixClose = { data, ts: now };
+        return data;
+    } catch (err) {
+        if (_vixClose && !tooOld(_vixClose.data.asOf)) return _vixClose.data;
+        // Never surface axios's message object: its config carries the API key.
+        throw new Error(err.response ? `FRED VIX: HTTP ${err.response.status}` : String(err.message));
+    }
+}
+
+const _rejectAfter = (promise, ms, label) => {
+    let t;
+    return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${label} timeout after ${ms}ms`)), ms); })])
+        .finally(() => clearTimeout(t));
+};
+
 async function getIndexQuote(symbol) {
     const now    = Date.now();
     const cached = _indexQuoteCache.get(symbol);
     if (cached && now - cached.ts < INDEX_QUOTE_TTL) return cached.data;
 
-    // ^VIX: try CBOE → Polygon → Yahoo → stale cache → throw
+    // ^VIX: try CBOE → Polygon → Yahoo → recent live reading → FRED last close → throw
     if (symbol === '^VIX') {
         // 1. CBOE — free, authoritative, no rate limit
         try {
@@ -751,10 +790,24 @@ async function getIndexQuote(symbol) {
     }
 
     try {
-        const data = await yahooProvider.getQuote(symbol);
+        const data = symbol === '^VIX'
+            ? await _rejectAfter(yahooProvider.getQuote(symbol), 3000, 'Yahoo VIX')
+            : await yahooProvider.getQuote(symbol);
         _indexQuoteCache.set(symbol, { data, ts: now });
         return data;
     } catch (err) {
+        // A live VIX from the last 4h beats yesterday's close; anything older does not.
+        const recentLive = cached && !cached.data.delayed && now - cached.ts < 4 * 60 * 60 * 1000;
+        if (symbol === '^VIX' && !recentLive) {
+            try {
+                const data = await _getVixFromFRED(now);
+                _indexQuoteCache.set(symbol, { data, ts: now });
+                logger.warn('[DataProvider] No live VIX — using last official close from FRED', { vix: data.price, asOf: data.asOf });
+                return data;
+            } catch (fredErr) {
+                logger.warn('[DataProvider] FRED VIX close also unavailable', { error: fredErr.message });
+            }
+        }
         if (cached) {
             // Return stale value — a 15-min-old VIX is far better than crashing the bot
             logger.warn(`[DataProvider] Index quote stale-served for ${symbol} (${Math.round((now - cached.ts) / 60000)}min old)`, { error: err.message });

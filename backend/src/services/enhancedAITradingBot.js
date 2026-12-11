@@ -1296,12 +1296,14 @@ function isMarketOpen() {
 async function getVixLevel() {
     try {
         const quote = await dataProvider.getQuote('^VIX');
-        const vixLevel = quote.price || 15;
-        logger.info('VIX level fetched', { vixLevel, provider: dataProvider.providerKey });
+        const vixLevel = quote.price || 20;
+        logger.info('VIX level fetched', { vixLevel, provider: dataProvider.providerKey, ...(quote.delayed ? { closeOf: quote.asOf } : {}) });
         return vixLevel;
     } catch (error) {
-        logger.warn('Could not fetch VIX, assuming normal level', { error: error.message });
-        return 15;
+        // 20 = no score bonus or penalty, same default as marketRegimeService. Was 15, which
+        // quietly ADDED points whenever VIX was unknown (2026-12-10).
+        logger.warn('Could not fetch VIX, assuming 20 (neutral)', { error: error.message });
+        return 20;
     }
 }
 

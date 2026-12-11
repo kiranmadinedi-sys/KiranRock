@@ -1107,6 +1107,32 @@ async function getScanTargetSize(etDate, deps = {}) {
     }
 }
 
+/**
+ * The full qualified list to scan on `etDate` when that date has no build of its own: the most
+ * recent WEEKDAY build in the 7 days up to it (same choice as getScanTargetSize, so the scan
+ * and its completion target agree). Returns { date, symbols } or null.
+ */
+async function getLatestHermesSymbols(etDate, deps = {}) {
+    const runQuery = deps.query || require('../config/database').query;
+    try {
+        const prev = await runQuery(
+            `SELECT universe_date::text AS d FROM hermes_build_status
+             WHERE universe_date <= $1::date AND universe_date >= $1::date - 7
+               AND EXTRACT(DOW FROM universe_date) NOT IN (0, 6)
+             ORDER BY universe_date DESC LIMIT 1`, [etDate]);
+        const date = prev.rows[0]?.d;
+        if (!date) return null;
+        const rows = await runQuery(
+            `SELECT symbol, tier FROM hermes_symbol_log
+             WHERE universe_date = $1 AND passed = true
+             ORDER BY tier ASC NULLS LAST, symbol ASC`, [date]);
+        return rows.rows.length > 0 ? { date, symbols: rows.rows.map(r => ({ symbol: r.symbol, tier: r.tier })) } : null;
+    } catch (err) {
+        console.warn('[HERMES] getLatestHermesSymbols lookup failed:', err.message);
+        return null;
+    }
+}
+
 /** Test hook: seed the in-memory cache. */
 function _setCacheForTest({ list, builtAt, universeDate }) {
     cachedStockUniverse = list; lastScreenTime = builtAt; cachedUniverseDate = universeDate;
@@ -1114,6 +1140,7 @@ function _setCacheForTest({ list, builtAt, universeDate }) {
 
 module.exports = {
     getScanTargetSize,
+    getLatestHermesSymbols,
     _isCacheValid,
     _setCacheForTest,
     loadRealAvgVolumes, // exported 2026-09-21 for testability

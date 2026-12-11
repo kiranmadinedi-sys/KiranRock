@@ -491,14 +491,27 @@ async function runNightlyUniverseScan(opts = {}) {
             // ~2,750. Scan the full qualified list here too. The build writes its completion
             // marker without awaiting it, so give it a few seconds.
             if (fullUniverse.length > 0) {
+                let gotOwnList = false;
                 for (let i = 0; i < 5; i++) {
                     const all = await marketScreenerService.getCompletedHermesSymbols(today).catch(() => null);
                     if (all && all.length > fullUniverse.length) {
                         console.log(`[NightlyScan] Fresh HERMES build: scanning all ${all.length} qualified symbols, not just the top ${fullUniverse.length}`);
                         fullUniverse = all.filter(s => s.tier !== 1).map(s => ({ symbol: s.symbol, isETF: false }));
+                        gotOwnList = true;
                         break;
                     }
                     await new Promise(r => setTimeout(r, 2000));
+                }
+                // No build for this date at all. 2026-12-10: an evening restart rebuilt HERMES
+                // under Dec 9's date, its 24h in-memory copy (top 1000) suppressed Dec 10's own
+                // build, and the scan covered 978 of ~3,243 — then the trigger relaunched every
+                // 5 min finding nothing left. Scan the latest weekday build's full list instead.
+                if (!gotOwnList) {
+                    const latest = await marketScreenerService.getLatestHermesSymbols(today).catch(() => null);
+                    if (latest && latest.symbols.length > fullUniverse.length) {
+                        console.log(`[NightlyScan] No HERMES build for ${today}: scanning all ${latest.symbols.length} qualified symbols from the ${latest.date} build, not just the cached top ${fullUniverse.length}`);
+                        fullUniverse = latest.symbols.filter(s => s.tier !== 1).map(s => ({ symbol: s.symbol, isETF: false }));
+                    }
                 }
             }
         }

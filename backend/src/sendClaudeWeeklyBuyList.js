@@ -45,9 +45,10 @@ async function login() {
 async function fetchPredictions(token, limit = 20) {
     const res = await axios.get(
         `${BASE_URL}/api/weekly/predictions?limit=${limit}&universe=TOP_200`,
-        // 15 min (was 5): a cold run analyses 200 stocks and took ~7 min on 2026-11-15 and
-        // 11-22, so the report gave up just before the answer arrived, two Sundays running.
-        { headers: { Authorization: `Bearer ${token}` }, timeout: 15 * 60 * 1000 }
+        // 25 min (was 15, before that 5): a cold run analyses 200 stocks and took ~7 min on 2026-11-15 and
+        // 11-22, so the report gave up just before the answer arrived, two Sundays running;
+        // 16.5 min on 2026-12-13. Normally a 7:25 prewarm (scheduleTelegramReport) has it ready.
+        { headers: { Authorization: `Bearer ${token}` }, timeout: 25 * 60 * 1000 }
     );
     return {
         picks:         (res.data?.topPicks || []).slice(0, limit),

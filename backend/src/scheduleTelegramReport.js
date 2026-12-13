@@ -454,6 +454,25 @@ schedule.scheduleJob({
   await sendCompleteReport(dayName, true);
 });
 
+// Sunday 7:25 AM ET: compute the buy list's predictions ahead of time (2026-12-13).
+// The 8:00 report asks the backend for TOP_200 / limit 20 / minScore 60; a cold run of
+// that took 16.5 min on 12-13 and the report's 15-min wait gave up 90 s too early
+// (14.5 min on the rerun). This run takes the same cache key, so its result is saved
+// to the shared snapshot file (30-min life) and the 8:00 request reads it instantly.
+schedule.scheduleJob({
+  rule: '25 7 * * 0',
+  tz: 'America/New_York'
+}, async () => {
+  logger.info('[Telegram Reports Scheduler] Sunday 7:25 AM - Prewarming weekly buy-list predictions');
+  const t0 = Date.now();
+  try {
+    const r = await getWeeklyPredictions({ universe: 'TOP_200', limit: 20, minScore: 60 });
+    logger.info('[Telegram Reports Scheduler] Buy-list predictions ready', { picks: r.topPicks?.length || 0, minutes: +((Date.now() - t0) / 60000).toFixed(1) });
+  } catch (error) {
+    logger.warn('[Telegram Reports Scheduler] Buy-list prewarm failed (8:00 report will compute it)', { error: error.message });
+  }
+});
+
 // Send Claude AI weekly buy list every Sunday at 8:00 AM EST (prep for Monday open)
 schedule.scheduleJob({
   rule: '0 8 * * 0',

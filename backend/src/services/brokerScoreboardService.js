@@ -216,25 +216,33 @@ function _userIds() {
     return env.length ? env : ['83f08677-e55a-48d1-bd31-f5b56fa79c23', 'ca632c53-8798-46f4-be94-29be0fede7f2'];
 }
 
-async function runWeekly({ now = new Date(), send = true } = {}) {
+async function runWeekly({ now = new Date(), send = true, retryDelayMs = 60 * 1000 } = {}) {
     const parts = [];
     let spy = null;
     for (const userId of _userIds()) {
-        try {
-            const cl = await _client(userId);
-            if (!spy) spy = await _spy(cl);
-            const a = await buildAccount(userId, { now, deps: { client: cl } });
-            const u = await query('SELECT username FROM users WHERE id = $1', [userId]).catch(() => ({ rows: [] }));
-            parts.push(format(u.rows[0]?.username || userId.slice(0, 8), a, spy));
-        } catch (err) {
-            logger.warn('[BrokerScoreboard] Account failed', { userId, error: err.message });
-            parts.push(`<b>${userId.slice(0, 8)}</b>: could not read the broker (${err.message})`);
+        // One retry after a pause (2026-12-12): the paper account timed out twice that day,
+        // once on Alpaca's maintenance and once just after it; a minute later it read in 8.5 s.
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                const cl = await _client(userId);
+                if (!spy) spy = await _spy(cl);
+                const a = await buildAccount(userId, { now, deps: { client: cl } });
+                const u = await query('SELECT username FROM users WHERE id = $1', [userId]).catch(() => ({ rows: [] }));
+                parts.push(format(u.rows[0]?.username || userId.slice(0, 8), a, spy));
+                break;
+            } catch (err) {
+                logger.warn('[BrokerScoreboard] Account failed', { userId, attempt, error: err.message });
+                if (attempt === 1) { await new Promise(r => setTimeout(r, retryDelayMs)); continue; }
+                parts.push(`<b>${userId.slice(0, 8)}</b>: could not read the broker (${err.message})`);
+            }
         }
     }
-    const text = `📒 <b>Broker scoreboard</b> — from the broker's fills only, ${now.toISOString().slice(0, 10)}\n\n${parts.join('\n\n')}`;
+    // Date in Central time: the UTC date is already tomorrow after 6 PM CT (12-12 evening run said 12-13).
+    const day = now.toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
+    const text = `📒 <b>Broker scoreboard</b> — from the broker's fills only, ${day}\n\n${parts.join('\n\n')}`;
     if (send) {
         await require('./telegramAlertService').sendAdminMessage(text, 'HTML').catch(() => {});
-        await require('./reportArchiveService').save({ kind: 'broker_scoreboard', title: `Broker scoreboard — ${now.toISOString().slice(0, 10)}`, body: text, format: 'html', adminOnly: true }).catch(() => {});
+        await require('./reportArchiveService').save({ kind: 'broker_scoreboard', title: `Broker scoreboard — ${day}`, body: text, format: 'html', adminOnly: true }).catch(() => {});
     }
     logger.info('[BrokerScoreboard] Built', { accounts: parts.length });
     return text;

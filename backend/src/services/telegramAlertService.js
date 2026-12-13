@@ -64,38 +64,102 @@ async function sendTelegramMessage(chatId, message, parseMode = 'Markdown', _par
             logger.warn('Telegram bot token not configured');
             return false;
         }
-
-        try {
-            // These calls are awaited directly in the trading bot's critical path
-            // (right after a trade executes, before it moves to the next stock) —
-            // axios has no default timeout, so a slow/hung Telegram API could stall
-            // the trading cycle indefinitely. Bounded here so a Telegram outage can
-            // only ever cost a few seconds, never contribute to a cycle timeout.
-            const response = await axios.post(`${TELEGRAM_API_URL}/sendMessage`, {
-                chat_id: chatId,
-                text: message,
-                parse_mode: parseMode
-            }, { timeout: 8000 });
-            logger.info('Telegram alert sent', { chatId, success: response.data.ok });
-            return response.data.ok;
-        } catch (err) {
-            // 400 = Telegram rejected the Markdown formatting — retry as plain text so
-            // the message is never silently lost due to a formatting edge case.
-            if (err.response?.status === 400 && parseMode) {
-                logger.warn('Telegram Markdown parse failed, retrying as plain text', { chatId, status: 400 });
-                const plain = await axios.post(`${TELEGRAM_API_URL}/sendMessage`, {
-                    chat_id: chatId,
-                    text: message.replace(/[*_`\[\]]/g, '')   // strip Markdown symbols
-                }, { timeout: 8000 });
-                logger.info('Telegram alert sent (plain fallback)', { chatId, success: plain.data.ok });
-                return plain.data.ok;
-            }
-            throw err;
-        }
+        return await _postOnce(chatId, message, parseMode);
     } catch (error) {
         logger.error('Failed to send Telegram alert', { error: error.message, reason: error.response?.data?.description, chatId });
+        if (_neverReachedTelegram(error)) _queueRetry(chatId, message, parseMode);
         return false;
     }
+}
+
+/** One send attempt (with the plain-text fallback); throws on failure. */
+async function _postOnce(chatId, message, parseMode) {
+    try {
+        // These calls are awaited directly in the trading bot's critical path
+        // (right after a trade executes, before it moves to the next stock) —
+        // axios has no default timeout, so a slow/hung Telegram API could stall
+        // the trading cycle indefinitely. Bounded here so a Telegram outage can
+        // only ever cost a few seconds, never contribute to a cycle timeout.
+        const response = await axios.post(`${TELEGRAM_API_URL}/sendMessage`, {
+            chat_id: chatId,
+            text: message,
+            parse_mode: parseMode
+        }, { timeout: 8000 });
+        logger.info('Telegram alert sent', { chatId, success: response.data.ok });
+        return response.data.ok;
+    } catch (err) {
+        // 400 = Telegram rejected the Markdown formatting — retry as plain text so
+        // the message is never silently lost due to a formatting edge case.
+        if (err.response?.status === 400 && parseMode) {
+            logger.warn('Telegram Markdown parse failed, retrying as plain text', { chatId, status: 400 });
+            const plain = await axios.post(`${TELEGRAM_API_URL}/sendMessage`, {
+                chat_id: chatId,
+                text: message.replace(/[*_`\[\]]/g, '')   // strip Markdown symbols
+            }, { timeout: 8000 });
+            logger.info('Telegram alert sent (plain fallback)', { chatId, success: plain.data.ok });
+            return plain.data.ok;
+        }
+        throw err;
+    }
+}
+
+// Retry after an internet drop (2026-12-13). The home WiFi's DNS fails for minutes at a
+// time; 65 alerts were lost in the week to Dec 13, because a failed send was only
+// logged. Messages that certainly never reached Telegram (name lookup or connection
+// failed) are kept for up to 30 minutes and resent with their original time. A read
+// timeout or reset is NOT retried: Telegram may already have delivered that message,
+// and a duplicate trade alert is worse than a missing one.
+const RETRY_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT']);
+const RETRY_MAX_AGE_MS = 30 * 60 * 1000;
+const RETRY_EVERY_MS = 60 * 1000;
+const RETRY_MAX_QUEUED = 200;
+const _retryQueue = [];
+let _retryTimer = null;
+
+function _neverReachedTelegram(err) {
+    return !err?.response && RETRY_CODES.has(err?.code);
+}
+
+function _queueRetry(chatId, message, parseMode, now = Date.now()) {
+    if (_retryQueue.length >= RETRY_MAX_QUEUED) {
+        logger.warn('[Telegram] Retry queue full — dropping the oldest message', { queued: _retryQueue.length });
+        _retryQueue.shift();
+    }
+    _retryQueue.push({ chatId, message, parseMode, failedAt: now });
+    if (!_retryTimer) {
+        _retryTimer = setInterval(() => { _flushRetries().catch(() => {}); }, RETRY_EVERY_MS);
+        _retryTimer.unref?.();
+    }
+}
+
+function _delayedLabel(failedAt) {
+    const t = new Date(failedAt).toLocaleTimeString('en-US', { timeZone: 'America/Chicago', hour: 'numeric', minute: '2-digit' });
+    return `(delayed: from ${t} CT, internet was down)\n`;
+}
+
+/** Resend queued messages in order; stop at the first failure (still offline). */
+async function _flushRetries(now = Date.now()) {
+    while (_retryQueue.length) {
+        const item = _retryQueue[0];
+        if (now - item.failedAt > RETRY_MAX_AGE_MS) {
+            _retryQueue.shift();
+            logger.warn('[Telegram] Gave up resending an alert after 30 minutes', { chatId: item.chatId });
+            continue;
+        }
+        try {
+            await _postOnce(item.chatId, _delayedLabel(item.failedAt) + item.message, item.parseMode);
+            _retryQueue.shift();
+            logger.info('[Telegram] Resent a delayed alert', { chatId: item.chatId, delayMin: Math.round((now - item.failedAt) / 60000) });
+        } catch (err) {
+            if (!_neverReachedTelegram(err)) {
+                _retryQueue.shift();   // Telegram answered with an error: retrying won't help
+                logger.warn('[Telegram] Delayed alert rejected — dropped', { chatId: item.chatId, error: err.message });
+                continue;
+            }
+            return;
+        }
+    }
+    if (_retryTimer) { clearInterval(_retryTimer); _retryTimer = null; }
 }
 
 /**
@@ -866,5 +930,8 @@ module.exports = {
     alertCreditSpreadExecuted,
     alertOptionsPositionClosed,
     alertOptionsBotStarted,
-    alertHighIVRank
+    alertHighIVRank,
+    // test hooks
+    _flushRetries,
+    _retryQueue
 };

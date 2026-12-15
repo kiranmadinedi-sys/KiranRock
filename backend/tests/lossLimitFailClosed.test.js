@@ -61,6 +61,16 @@ describe('weekly loss limit', () => {
         query.mockRejectedValueOnce(new Error('connection terminated'));
         expect(await _test.checkWeeklyLossLimit('w2', 7500, {})).toBe(true);
     });
+    test('broker account unreadable → no new buys, no alert, no DB read', async () => {
+        expect(await _test.checkWeeklyLossLimit('w4', 7500, { _accountUnverified: true })).toBe(true);
+        expect(query).not.toHaveBeenCalled();
+        expect(tg.sendMessage).not.toHaveBeenCalled();
+    });
+    test('$0 account value (new account, DB fallback) → no false WEEKLY LOSS alert', async () => {
+        query.mockResolvedValueOnce({ rows: [{ pnl: 0 }] });
+        expect(await _test.checkWeeklyLossLimit('w5', 0, {})).toBe(true);
+        expect(tg.sendMessage).not.toHaveBeenCalled();
+    });
     test('normal week → keep trading', async () => {
         query.mockResolvedValueOnce({ rows: [{ pnl: -85 }] });
         expect(await _test.checkWeeklyLossLimit('w3', 7500, {})).toBe(false);

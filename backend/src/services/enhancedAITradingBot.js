@@ -1253,6 +1253,16 @@ async function checkDailyLossLimit(userId, riskConfig, totalPortfolioValue = 0, 
  * error). A failed read halts new buys this cycle (fail closed).
  */
 async function checkWeeklyLossLimit(userId, totalPortfolioValue, sessionRiskConfig = {}) {
+    // 2026-12-15: when the broker account can't be read (internet drop), the value falls back to
+    // the DB figure, which is $0 for a new account — the limit became $0 and "$0 ≤ $0" sent a false
+    // WEEKLY LOSS LIMIT alert to chandra6347. Without a real account value there is no limit to
+    // compare against: block new buys this cycle (fail closed) but send no alert.
+    if (sessionRiskConfig?._accountUnverified || !(totalPortfolioValue > 0)) {
+        logger.warn('[SHIELD] Weekly loss check skipped — account value unknown this cycle, no new buys', {
+            userId, totalPortfolioValue, accountUnverified: !!sessionRiskConfig?._accountUnverified
+        });
+        return true;
+    }
     try {
         const weeklyPnl  = await _realizedPnlSince(userId, `date_trunc('week', CURRENT_DATE)`);
         const weeklyLimit = -(totalPortfolioValue * (sessionRiskConfig?.weeklyLossLimit || 0.10)); // PANTHEON: 10% weekly max loss

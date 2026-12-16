@@ -76,3 +76,33 @@ describe('weekly loss limit', () => {
         expect(await _test.checkWeeklyLossLimit('w3', 7500, {})).toBe(false);
     });
 });
+
+describe('Core holdings do not count against the swing daily loss limit (2026-12-16)', () => {
+    const core = new Set(['LAES', 'AI', 'CHPT']);
+    const positions = [
+        { symbol: 'LAES', unrealizedIntradayPL: -1020.30 },
+        { symbol: 'CHPT', unrealizedIntradayPL: -23.50 },
+        { symbol: 'AI',   unrealizedIntradayPL: -3.50 },
+        { symbol: 'YMM',  unrealizedIntradayPL: -1.71 },
+        { symbol: 'EPR',  unrealizedIntradayPL: -0.62 },
+        { symbol: 'BIIB', unrealizedIntradayPL: 4.47 },
+    ];
+    test('sums only Core positions', () => {
+        expect(_test.coreIntradayPnl(positions, core)).toBeCloseTo(-1047.30, 2);
+    });
+    test('chandra6347 12-16: −$1,060 account day, −$1,047 of it Core → swing −$13, no halt', async () => {
+        const swingDay = -1060.75 - _test.coreIntradayPnl(positions, core);
+        const r = await _test.checkDailyLossLimit('c1', {}, 8918, swingDay);
+        expect(r.halt).toBe(false);
+    });
+    test('a real swing loss still halts', async () => {
+        const withLoss = positions.concat([{ symbol: 'XYZ', unrealizedIntradayPL: -150 }]);
+        const swingDay = (-1060.75 - 150) - _test.coreIntradayPnl(withLoss, core);
+        const r = await _test.checkDailyLossLimit('c2', {}, 8918, swingDay);
+        expect(r.halt).toBe(true);
+    });
+    test('missing/odd values are ignored, symbols matched case-insensitively', () => {
+        expect(_test.coreIntradayPnl([{ symbol: 'laes', unrealizedIntradayPL: -10 }, { symbol: 'AI', unrealizedIntradayPL: NaN }], core)).toBe(-10);
+        expect(_test.coreIntradayPnl(null, core)).toBe(0);
+    });
+});

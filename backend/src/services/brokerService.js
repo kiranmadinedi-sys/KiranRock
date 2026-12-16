@@ -1094,6 +1094,8 @@ const alpacaBroker = (() => {
             currentPrice:  parseFloat(p.current_price),
             marketValue:   parseFloat(p.market_value),
             unrealizedPL:  parseFloat(p.unrealized_pl),
+            // Today's change on this position (vs yesterday's close, or vs cost if bought today).
+            unrealizedIntradayPL: parseFloat(p.unrealized_intraday_pl),
             // 'us_equity' or 'crypto' — lets callers apply the right trading-hours
             // rule per position instead of assuming everything follows NYSE hours.
             assetClass:    p.asset_class || 'us_equity'

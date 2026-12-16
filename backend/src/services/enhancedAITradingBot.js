@@ -1226,6 +1226,17 @@ function _lossAlertOnce(userId, kind) {
  * (realized + stop fills + open positions); without it, today's closed trades. If neither can
  * be read, new buys are blocked this cycle (fail closed) — exits keep running.
  */
+/** Sum of today's change on the account's Core positions (the user's, not the swing bot's). */
+function coreIntradayPnl(positions, coreSymbols) {
+    let sum = 0;
+    for (const p of positions || []) {
+        if (!coreSymbols.has(String(p.symbol).toUpperCase())) continue;
+        const v = Number(p.unrealizedIntradayPL);
+        if (Number.isFinite(v)) sum += v;
+    }
+    return sum;
+}
+
 async function checkDailyLossLimit(userId, riskConfig, totalPortfolioValue = 0, brokerDayPnl = null) {
     const lossLimit = -(Math.max(15, totalPortfolioValue * 0.01));
     let dailyPnl, source;
@@ -3508,6 +3519,24 @@ async function executeAutonomousTrading(userId) {
                 availableBalance = Math.max(0, brokerAcct.cashBalance ?? brokerAcct.buyingPower);
                 sessionRiskConfig._brokerDayPnl = Number.isFinite(brokerAcct.equity) && Number.isFinite(brokerAcct.lastEquity) && brokerAcct.lastEquity > 0
                     ? brokerAcct.equity - brokerAcct.lastEquity : null;
+                // 2026-12-16: Core holdings are the user's long-term positions, outside the swing
+                // bot. Their daily moves were counted against the bot's daily loss limit —
+                // chandra6347's transferred-in LAES fell $1,020 and halted all swing buys all day
+                // while the bot's own trades were about flat. Take the Core positions' day change
+                // out. If positions can't be read, keep the whole-account figure (the stricter one).
+                if (Number.isFinite(sessionRiskConfig._brokerDayPnl) && _coreSymbols.size > 0) {
+                    try {
+                        const corePnl = coreIntradayPnl(await brokerService.getPositions(userId), _coreSymbols);
+                        if (corePnl !== 0) {
+                            logger.info('[SHIELD] Daily loss excludes Core holdings', {
+                                userId, accountDayPnl: sessionRiskConfig._brokerDayPnl.toFixed(2), coreDayPnl: corePnl.toFixed(2)
+                            });
+                            sessionRiskConfig._brokerDayPnl -= corePnl;
+                        }
+                    } catch (posErr) {
+                        logger.warn('[SHIELD] Could not read positions to exclude Core from daily loss — using whole account', { userId, err: posErr.message });
+                    }
+                }
                 logger.info('[CashGuard] Synced from Alpaca', {
                     userId,
                     portfolioValue: totalPortfolioValue.toFixed(2),
@@ -6233,7 +6262,7 @@ if (process.env.NODE_ENV === 'test') {
     module.exports._test = {
         checkMaxDrawdown, drawdownBlocksLiveBuys, rotateScanList, equalPositionSize,
         checkLossStreakBreaker,
-        checkDailyLossLimit, checkWeeklyLossLimit,
+        checkDailyLossLimit, checkWeeklyLossLimit, coreIntradayPnl,
         _sessionVolumeFraction,
         deriveStockSetupFamily,
         refreshSectorRotationCache,

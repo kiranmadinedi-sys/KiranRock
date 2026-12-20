@@ -164,6 +164,42 @@ function metrics(series, { from = '', to = '9999' } = {}) {
     };
 }
 
+/**
+ * "Is it learning?" (owner request 2026-12-20). If the bot were learning, later blocks of
+ * swing trades should do better than earlier ones.
+ *
+ * - Fixed blocks of `size` closes, oldest first, each with profit factor, win rate and net $.
+ * - Trend: least-squares slope of block profit factor against block number. It's shown only
+ *   with at least 3 full blocks, and even then it's a hint, not proof: block profit factor is noisy.
+ * - Monthly: the same figures per calendar month (UTC date of the close).
+ */
+function learningCheck(events, { strategy = 'swing', size = 60 } = {}) {
+    const ev = events.filter(e => e.strategy === strategy).sort((a, b) => (a.time < b.time ? -1 : 1));
+    const summarize = list => {
+        const g = list.filter(e => e.pnl > 0).reduce((s, e) => s + e.pnl, 0);
+        const l = -list.filter(e => e.pnl <= 0).reduce((s, e) => s + e.pnl, 0);
+        return { closes: list.length, net: g - l, winRate: list.length ? list.filter(e => e.pnl > 0).length / list.length : null, profitFactor: l > 0 ? g / l : null };
+    };
+    const blocks = [];
+    for (let i = 0; i + size <= ev.length; i += size) {
+        const b = ev.slice(i, i + size);
+        blocks.push({ from: b[0].time.slice(0, 10), to: b[b.length - 1].time.slice(0, 10), ...summarize(b) });
+    }
+    const rest = ev.length % size;
+    const partial = rest ? { from: ev[ev.length - rest].time.slice(0, 10), to: ev[ev.length - 1].time.slice(0, 10), ...summarize(ev.slice(-rest)) } : null;
+    let trend = null;
+    const pts = blocks.map((b, i) => [i, b.profitFactor]).filter(p => p[1] != null);
+    if (pts.length >= 3) {
+        const mx = pts.reduce((s, p) => s + p[0], 0) / pts.length, my = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+        const num = pts.reduce((s, p) => s + (p[0] - mx) * (p[1] - my), 0), den = pts.reduce((s, p) => s + (p[0] - mx) ** 2, 0);
+        trend = den > 0 ? num / den : null;
+    }
+    const byMonth = new Map();
+    for (const e of ev) { const m = e.time.slice(0, 7); if (!byMonth.has(m)) byMonth.set(m, []); byMonth.get(m).push(e); }
+    const monthly = [...byMonth.entries()].map(([month, list]) => ({ month, ...summarize(list) }));
+    return { strategy, size, blocks, partial, trend, monthly };
+}
+
 /** The approved Nov 29 decision table. */
 function verdict(m, { closedTrades, minDays = 60, minTrades = 30 }) {
     if (!m || m.days < minDays || closedTrades < minTrades) return 'TOO FEW DAYS OR TRADES: keep measuring, declare nothing';
@@ -327,6 +363,7 @@ async function buildAccount({ userId, username }, { rawDir } = {}) {
         full, last3m: metrics(series, { from: d90 > start ? d90 : start }), monthly,
         verdict: verdict(full, { closedTrades: swingCloses || closedSince }),
         strategies: stats, unrealized: unreal, dividends, fees, interest, dollars,
+        learning: learningCheck(events.filter(e => e.time.slice(0, 10) > start)),
         checks: { cashRebuilt, brokerCash: +account.cash, cashGap, exposureOk, unknownBasis, suspectFlowDays, fills: fills.length, activities: acts.length, closedSince },
     };
 }
@@ -365,6 +402,19 @@ function formatMarkdown(results, { generatedAt }) {
             const x = r.strategies[s] || { closes: 0 };
             L.push(`| ${s} | ${x.closes} | ${x.winRate == null ? '–' : pct(x.winRate, 0).replace('+', '')} | ${num(x.profitFactor)} | ${usd(x.net ?? 0)} | ${usd(r.unrealized[s] ?? 0)} |`);
         }
+        const lc = r.learning;
+        if (lc && (lc.blocks.length || lc.monthly.length)) {
+            L.push(``, `**Is it learning? (swing, closed trades only)**`, ``,
+                `If the bot were learning, later rows should do better than earlier ones.`, ``,
+                `| Block of ${lc.size} closes | Dates | Win rate | Profit factor | Net |`, `|---|---|---|---|---|`);
+            lc.blocks.forEach((b, i) => L.push(`| ${i + 1} | ${b.from} → ${b.to} | ${pct(b.winRate, 0).replace('+', '')} | ${num(b.profitFactor)} | ${usd(b.net)} |`));
+            if (lc.partial) L.push(`| latest ${lc.partial.closes} (partial) | ${lc.partial.from} → ${lc.partial.to} | ${pct(lc.partial.winRate, 0).replace('+', '')} | ${num(lc.partial.profitFactor)} | ${usd(lc.partial.net)} |`);
+            L.push(``, lc.trend == null
+                ? `Trend: not enough full blocks yet (needs 3).`
+                : `Trend in profit factor per block: ${lc.trend >= 0 ? '+' : '−'}${Math.abs(lc.trend).toFixed(2)} per block (${lc.trend > 0.05 ? 'improving' : lc.trend < -0.05 ? 'getting worse' : 'flat'}). A hint, not proof: block results are noisy.`);
+            L.push(``, `| Month | Closes | Win rate | Profit factor | Net |`, `|---|---|---|---|---|`);
+            for (const m of lc.monthly) L.push(`| ${m.month} | ${m.closes} | ${pct(m.winRate, 0).replace('+', '')} | ${num(m.profitFactor)} | ${usd(m.net)} |`);
+        }
         L.push(``, `Dividends ${usd(r.dividends)} · fees ${usd(r.fees)} · interest ${usd(r.interest)}`, ``,
             `Checks: cash rebuilt from activities $${r.checks.cashRebuilt.toFixed(0)} vs broker $${r.checks.brokerCash.toFixed(0)} (gap ${usd(r.checks.cashGap)}${r.checks.exposureOk ? ', OK' : ': exposure figures NOT reliable'}) · ${r.checks.fills} fills · ${r.checks.unknownBasis} sales with no recorded buy` +
             (r.checks.suspectFlowDays.length ? ` · ⚠ deposit days that still moved >20%: ${r.checks.suspectFlowDays.join(', ')}` : ' · deposit days check OK'));
@@ -379,4 +429,4 @@ function formatMarkdown(results, { generatedAt }) {
     return L.join('\n');
 }
 
-module.exports = { VERSION, flowsByDate, openingBalanceIds, cashByDate, dailySeries, maxDrawdown, sharpe, metrics, verdict, strategyStats, buildAccount, formatMarkdown };
+module.exports = { VERSION, flowsByDate, openingBalanceIds, cashByDate, dailySeries, maxDrawdown, sharpe, metrics, verdict, strategyStats, learningCheck, buildAccount, formatMarkdown };

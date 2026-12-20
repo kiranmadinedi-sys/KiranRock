@@ -69,6 +69,19 @@ describe('Dec 19 decision report maths (2026-12-20)', () => {
         expect(c.get('2026-12-01')).toBeCloseTo(-200 + 65, 6);
     });
 
+    test('"is it learning?" blocks, partial block, trend and months', () => {
+        // 9 swing closes in blocks of 3: block PF 0.5, 1, 2 → improving. One core close is ignored.
+        const mk = (day, pnl, strategy = 'swing') => ({ time: `2026-0${day < 5 ? 1 : 2}-0${day}T15:00:00Z`, pnl, strategy });
+        const ev = [mk(1, 10), mk(1, -20), mk(2, 0), mk(2, 10), mk(3, -10), mk(3, 0), mk(4, 20), mk(5, -10), mk(5, 0),
+            mk(6, 5), mk(6, -1, 'core')];
+        const lc = svc.learningCheck(ev, { size: 3 });
+        expect(lc.blocks.map(b => b.profitFactor)).toEqual([0.5, 1, 2]);
+        expect(lc.trend).toBeCloseTo(0.75, 10);
+        expect(lc.partial.closes).toBe(1);
+        expect(lc.monthly.map(m => [m.month, m.closes])).toEqual([['2026-01', 7], ['2026-02', 3]]);
+        expect(svc.learningCheck(ev.slice(0, 6), { size: 3 }).trend).toBeNull();
+    });
+
     test('verdict follows the approved table', () => {
         const base = { days: 100 };
         expect(svc.verdict({ ...base, twr: 0.1, spy: 0.05, blend: 0.04 }, { closedTrades: 50 })).toMatch(/^BEATS SPY AND/);

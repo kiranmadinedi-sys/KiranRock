@@ -191,6 +191,15 @@ export default function CoreHoldingsView() {
                     </button>
                 </div>
 
+                {/* 2026-12-20: a user set targets but never pressed Enable, and believed Core was buying. */}
+                {!status.settings.enabled && status.totalTargetPct > 0 && (
+                    <div className="mt-4 p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200 text-sm">
+                        <strong>Core is OFF</strong>: nothing on this list will be bought, even with targets set
+                        ({status.totalTargetPct}% in total). Press <strong>Enable</strong> to start buying toward the targets
+                        after 10:00 AM ET on trading days. Shares you already hold here are still kept and never sold.
+                    </div>
+                )}
+
                 <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4">
                     <div>
                         <div className="text-xs text-slate-500 dark:text-slate-400">Core Value</div>

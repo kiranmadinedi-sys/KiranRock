@@ -134,7 +134,7 @@ const HANDLERS = {
         const holdings = rows.filter(r => r.symbol !== payload.symbol).map(r => ({ symbol: r.symbol, targetPct: r.targetPct }));
         holdings.push({ symbol: payload.symbol, targetPct: payload.targetPct });
         await core.saveConfig(userId, { holdings });
-        return `${payload.symbol} core target is now ${payload.targetPct}%. Buys toward it start after 10:00 AM ET on trading days.`;
+        return `${payload.symbol} core target is now ${payload.targetPct}%. ${await _coreBuyNote(core, userId, 'Buys toward it start after 10:00 AM ET on trading days.')}`;
     },
     // 2026-10-26: "Add to core" from the watchlist on a live account.
     async core_add(userId, payload) {
@@ -143,9 +143,23 @@ const HANDLERS = {
         const holdings = rows.filter(r => r.symbol !== payload.symbol).map(r => ({ symbol: r.symbol, targetPct: r.targetPct }));
         holdings.push({ symbol: payload.symbol, targetPct: payload.targetPct });
         await core.saveConfig(userId, { holdings });
-        return `${payload.symbol} added to core at ${payload.targetPct}%. Buys start after 10:00 AM ET on trading days.`;
+        return `${payload.symbol} added to core at ${payload.targetPct}%. ${await _coreBuyNote(core, userId, 'Buys start after 10:00 AM ET on trading days.')}`;
     },
 };
+
+/**
+ * 2026-12-20: the "buys start" line was shown even when the account's Core switch was off, so a
+ * user believed Core was buying when it never had. Say so plainly when Core is off.
+ */
+async function _coreBuyNote(core, userId, onText) {
+    try {
+        const s = await core.getSettings(userId);
+        if (s && s.enabled) return onText;
+        return 'Core is OFF for this account, so nothing will be bought. Turn on Core in Settings -> Core Holdings to start buying.';
+    } catch (_) {
+        return onText;
+    }
+}
 
 /** Keep a core-guidance alert's decision in sync with its approval (never fails the decision). */
 async function _syncGuidance(id, status) {

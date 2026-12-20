@@ -29,6 +29,13 @@ const NYSE_HOLIDAYS = new Set([
     '2026-05-25', '2026-06-19',
     '2026-07-03', '2026-07-04', // July 4 falls on Sat → NYSE observes on Fri July 3
     '2026-09-07', '2026-11-26', '2026-12-25',
+    // 2027 (added 2026-12-20, checked against nyse.com/markets/hours-calendars). Before this,
+    // Fri 2027-01-01 would have been treated as a trading day.
+    '2027-01-01', '2027-01-18', '2027-02-15', '2027-03-26',
+    '2027-05-31', '2027-06-18', // Juneteenth falls on Sat → observed Fri June 18
+    '2027-07-05',               // July 4 falls on Sun → observed Mon July 5
+    '2027-09-06', '2027-11-25',
+    '2027-12-24',               // Christmas falls on Sat → observed Fri Dec 24
 ]);
 
 // Early-close days: NYSE closes at 1:00 PM ET (found 2026-11-22: before this, every weekday
@@ -38,6 +45,7 @@ const NYSE_HOLIDAYS = new Set([
 const NYSE_EARLY_CLOSES = new Set([
     '2025-07-03', '2025-11-28', '2025-12-24',
     '2026-11-27', '2026-12-24',
+    '2027-11-26', // the only 2027 early close per NYSE (no July 2 or Dec 23 early close in 2027)
 ]);
 const REGULAR_CLOSE_MIN = 16 * 60;
 const EARLY_CLOSE_MIN = 13 * 60;

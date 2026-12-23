@@ -340,7 +340,10 @@ const alpacaBroker = (() => {
 
         // PANTHEON: limit orders only — never market orders.
         // Limit price is set 0.5% above ask to ensure fill while avoiding slippage surprise.
-        const limitPrice = parseFloat(((quote.price || quote.ask || quote.bid || 0) * 1.005).toFixed(2));
+        // meta.limitPrice (2026-12-23): a user-chosen limit from the Core "Buy up to target" dialog. Optional;
+        // every other caller keeps the computed price.
+        const limitPrice = meta.limitPrice > 0 ? Number(meta.limitPrice)
+            : parseFloat(((quote.price || quote.ask || quote.bid || 0) * 1.005).toFixed(2));
         const order = await client.createOrder({
             symbol,
             qty:           quantity,
@@ -945,7 +948,8 @@ const alpacaBroker = (() => {
         // Sell limit is set 0.5% below current price to ensure fill while protecting against flash drops.
         const dataProvider = require('./dataProvider');
         const sellQuote = await dataProvider.getQuote(symbol).catch(() => null);
-        const sellPrice = parseFloat(((sellQuote?.price || 0) * 0.995).toFixed(2));
+        // meta.limitPrice (2026-12-23): user-chosen limit from the Core "Sell down to target" dialog. Optional.
+        const sellPrice = meta.limitPrice > 0 ? Number(meta.limitPrice) : parseFloat(((sellQuote?.price || 0) * 0.995).toFixed(2));
 
         let order;
         const _sellParams = {

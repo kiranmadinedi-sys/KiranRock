@@ -246,7 +246,17 @@ async function rebalanceCore(userId) {
     const equity = account.portfolioValue;
     let cash = Math.max(0, account.cashBalance ?? 0);
     const { cashReservePct } = await getSettings(userId);
-    const reserve = equity * cashReservePct / 100; // kept free for swing trades
+    // Kept free for swing trades, plus any proceeds the user set aside with "keep as cash" on a Core sale
+    // (2026-12-23, coreManualOrderService) so Core doesn't reinvest them.
+    // Fail closed: if the set-aside amount can't be read, buy nothing today rather than spend it.
+    const manual = require('./coreManualOrderService');
+    await manual.syncKeepCash(userId).catch(err => logger.warn('[Core] Keep-cash sync failed', { userId, error: err.message }));
+    let heldCash;
+    try { heldCash = await manual.getHeldCash(userId); } catch (err) {
+        logger.warn('[Core] Set-aside cash unreadable — skipping buys today', { userId, error: err.message });
+        return [{ action: 'held_cash_unreadable' }];
+    }
+    const reserve = equity * cashReservePct / 100 + heldCash;
     // Per-order cap: the platform-wide MAX_BOT_INVESTMENT_USD only. The account's
     // maxOrderNotional is a SWING-trade size limit (paper $500, kmadined $900) — applied to
     // core it made SPY (~$770/share) unbuyable forever (found 2026-10-19, first live run).
@@ -429,8 +439,9 @@ async function getStatus(userId) {
         sweepSymbol: addons?.sweep?.symbol, sweepQty: addons?.sweep?.qty || 0 }) : null;
     const coreValue = rows.reduce((sum, r) => sum + (bySym[r.symbol]?.mv || 0), 0);
     const corePl = rows.reduce((sum, r) => sum + (bySym[r.symbol]?.pl || 0), 0);
+    const heldCashUsd = await require('./coreManualOrderService').getHeldCash(userId).catch(() => 0);
     return {
-        settings,
+        settings: { ...settings, heldCashUsd },
         equity, cash,
         totalTargetPct: rows.reduce((sum, r) => sum + r.targetPct, 0),
         holdings: rows.map(r => {

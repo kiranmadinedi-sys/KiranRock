@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { getApiBaseUrl } from '../config';
+import CoreOrderDialog from './CoreOrderDialog';
 
 interface CoreHolding {
     symbol: string;
@@ -26,7 +27,7 @@ interface Benchmark {
 }
 
 interface CoreStatus {
-    settings: { enabled: boolean; cashReservePct: number };
+    settings: { enabled: boolean; cashReservePct: number; heldCashUsd?: number };
     equity: number | null;
     cash: number | null;
     totalTargetPct: number;
@@ -59,6 +60,7 @@ export default function CoreHoldingsView() {
     const [error, setError] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
     const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+    const [order, setOrder] = useState<{ symbol: string; side: 'sell' | 'buy' } | null>(null);
 
     const authHeaders = () => ({ 'Authorization': `Bearer ${localStorage.getItem('token')}`, 'Content-Type': 'application/json' });
 
@@ -113,6 +115,15 @@ export default function CoreHoldingsView() {
         } finally {
             setSaving(false);
         }
+    };
+
+    const releaseHeldCash = async () => {
+        try {
+            const res = await fetch(`${getApiBaseUrl()}/api/core-holdings/manual/release-cash`, { method: 'POST', headers: authHeaders() });
+            if (!res.ok) throw new Error('Failed to release');
+            flash('success', 'Released — Core can reinvest that cash at its next daily run (after 10:00 AM ET on a trading day).');
+            await loadData(false);
+        } catch (e: any) { flash('error', e.message || 'Failed to release'); }
     };
 
     const heldSymbols = new Set((status?.holdings || []).filter(h => h.qty > 0).map(h => h.symbol));
@@ -318,6 +329,7 @@ export default function CoreHoldingsView() {
                                     <th className="pb-2">P&L</th>
                                     <th className="pb-2">Dividends</th>
                                     <th className="pb-2" title="US long-term holding period: held more than one year (first lot). Not tax advice.">Long-term from</th>
+                                    <th className="pb-2" title="Manual orders with your own limit price. Core never sells by itself.">Trade</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -333,11 +345,31 @@ export default function CoreHoldingsView() {
                                         <td className={`py-2 ${h.unrealizedPl >= 0 ? 'text-green-600' : 'text-red-600'}`}>{h.qty > 0 ? money(h.unrealizedPl) : '—'}</td>
                                         <td className="py-2">{money(status.addons?.dividends?.bySymbol?.[h.symbol] ?? 0)}</td>
                                         <td className="py-2 whitespace-nowrap">{status.addons?.longTerm?.[h.symbol]?.longTermFrom ?? '—'}</td>
+                                        <td className="py-2 whitespace-nowrap">
+                                            {h.targetPct > 0 && h.targetUsd != null && h.value - h.targetUsd >= 50 && (
+                                                <button onClick={() => setOrder({ symbol: h.symbol, side: 'sell' })}
+                                                    className="px-2 py-1 rounded-lg text-xs bg-red-100 text-red-700 hover:bg-red-200 dark:bg-red-900/40 dark:text-red-300">Sell down to target</button>
+                                            )}
+                                            {h.targetPct > 0 && h.targetUsd != null && h.targetUsd - h.value >= 50 && (
+                                                <button onClick={() => setOrder({ symbol: h.symbol, side: 'buy' })}
+                                                    className="px-2 py-1 rounded-lg text-xs bg-green-100 text-green-700 hover:bg-green-200 dark:bg-green-900/40 dark:text-green-300">Buy up to target</button>
+                                            )}
+                                        </td>
                                     </tr>
                                 ))}
                             </tbody>
                         </table>
                     </div>
+                    {(status.settings.heldCashUsd ?? 0) > 0.005 && (
+                        <div className="mt-3 flex items-center gap-3 text-sm text-slate-700 dark:text-slate-200">
+                            <span>Cash set aside from Core sales: <b>{money(status.settings.heldCashUsd ?? 0)}</b> — Core won&apos;t reinvest it.</span>
+                            <button onClick={releaseHeldCash} className="px-2 py-1 rounded-lg text-xs bg-slate-100 dark:bg-slate-700">Release</button>
+                        </div>
+                    )}
+                    {order && (
+                        <CoreOrderDialog symbol={order.symbol} side={order.side} onClose={() => setOrder(null)}
+                            onDone={msg => { setOrder(null); flash('success', msg, 9000); loadData(false); }} />
+                    )}
                     {(() => {
                         const h = status.holdings.find(x => x.priceAsOf);
                         if (!h?.priceAsOf) return null;

@@ -84,6 +84,25 @@ router.put('/sweep', async (req, res) => {
     try { res.json(await require('./../services/coreAddonsService').setSweepEnabled(req.userId, !!req.body?.enabled)); }
     catch (error) { res.status(error.status || 400).json({ error: error.message }); }
 });
+/**
+ * Manual Core orders (2026-12-23): "Sell down to target" / "Buy up to target" with the user's limit price.
+ * Always the logged-in user's own account (req.userId); preview places nothing; order needs the previewed qty.
+ */
+const manual = require('./../services/coreManualOrderService');
+router.post('/manual/preview', async (req, res) => {
+    try { res.json(await manual.preview(req.userId, { symbol: req.body?.symbol, side: req.body?.side, limitPrice: req.body?.limitPrice })); }
+    catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+});
+router.post('/manual/order', async (req, res) => {
+    try {
+        const { symbol, side, limitPrice, expectedQty, keepCash } = req.body || {};
+        res.json(await manual.execute(req.userId, { symbol, side, limitPrice, expectedQty, keepCash: keepCash === true }));
+    } catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+});
+router.post('/manual/release-cash', async (req, res) => {
+    try { res.json(await manual.releaseHeldCash(req.userId)); }
+    catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+});
 router.delete('/watchlist/:symbol', async (req, res) => {
     try { await watchlist.removeSymbol(req.userId, req.params.symbol); res.json({ rows: await watchlist.getWatchlist(req.userId) }); }
     catch (error) { res.status(400).json({ error: error.message }); }

@@ -25,10 +25,15 @@ async function _spyPct(fromDate) {
 }
 
 async function _sells(userId, since) {
+    // 2026-12-23: manual Core sales (Core page "Sell down to target") are not swing trades — leave them out,
+    // including a late fill the reconciler records under another note (matched by broker order id).
+    await require('./coreManualOrderService').ensureTables().catch(() => {});
     const r = await query(
         `SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE pnl > 0)::int AS wins,
                 COALESCE(SUM(pnl), 0)::float AS pnl, AVG(pnl_percent)::float AS avg_pct
-         FROM trades WHERE user_id::text = $1 AND action = 'SELL' AND trade_date >= $2::date`, [userId, since]);
+         FROM trades t WHERE user_id::text = $1 AND action = 'SELL' AND trade_date >= $2::date
+           AND COALESCE(t.notes, '') NOT LIKE 'Core %'
+           AND NOT EXISTS (SELECT 1 FROM core_manual_orders c WHERE c.order_id IS NOT NULL AND c.order_id = t.broker_order_id)`, [userId, since]);
     return r.rows[0];
 }
 

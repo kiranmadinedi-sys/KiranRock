@@ -13,6 +13,7 @@ describe('coreHoldingsService', () => {
             getAccountInfo: jest.fn(), getPositions: jest.fn(), getOpenOrders: jest.fn().mockResolvedValue([]), buyMarket: jest.fn(),
         }));
         jest.doMock('../src/services/dataProvider', () => ({ getQuote: jest.fn() }));
+        jest.doMock('../src/services/coreManualOrderService', () => ({ syncKeepCash: jest.fn().mockResolvedValue(), getHeldCash: jest.fn().mockResolvedValue(0) }));
         jest.doMock('../src/services/tradingControlService', () => ({ getUserTradingControls: jest.fn().mockResolvedValue({ maxOrderNotional: 0 }) }));
         process.env.MAX_BOT_INVESTMENT_USD = '15000';
         process.env.CORE_FRACTIONAL = 'off'; // whole-share cases below; fractional cases set 'on'
@@ -80,6 +81,28 @@ describe('coreHoldingsService', () => {
         const actions = await core.rebalanceCore('u1');
         expect(broker.buyMarket).not.toHaveBeenCalled(); // $3,000 − $2,500 reserve = $500 < 1 share
         expect(actions[0].action).toBe('no_cash');
+    });
+
+    // 2026-12-23: cash the user set aside from a Core sale ("keep as cash") counts as reserve; unreadable = buy nothing.
+    test('cash set aside from Core sales is not spent by rebalance', async () => {
+        jest.doMock('../src/services/coreManualOrderService', () => ({ syncKeepCash: jest.fn().mockResolvedValue(), getHeldCash: jest.fn().mockResolvedValue(6000) }));
+        coreRows([{ symbol: 'SPY', targetPct: 50 }]);
+        broker.getAccountInfo.mockResolvedValue({ portfolioValue: 10000, cashBalance: 9000 });
+        broker.getPositions.mockResolvedValue([]);
+        dataProvider.getQuote.mockResolvedValue({ price: 700 });
+        const actions = await core.rebalanceCore('u1');
+        // $9,000 − ($2,500 reserve + $6,000 set aside) = $500 < 1 share
+        expect(broker.buyMarket).not.toHaveBeenCalled();
+        expect(actions[0].action).toBe('no_cash');
+    });
+    test('if the set-aside cash cannot be read, rebalance buys nothing (fail closed)', async () => {
+        jest.doMock('../src/services/coreManualOrderService', () => ({ syncKeepCash: jest.fn().mockResolvedValue(), getHeldCash: jest.fn().mockRejectedValue(new Error('db down')) }));
+        coreRows([{ symbol: 'SPY', targetPct: 50 }]);
+        broker.getAccountInfo.mockResolvedValue({ portfolioValue: 10000, cashBalance: 9000 });
+        broker.getPositions.mockResolvedValue([]);
+        const actions = await core.rebalanceCore('u1');
+        expect(broker.buyMarket).not.toHaveBeenCalled();
+        expect(actions[0].action).toBe('held_cash_unreadable');
     });
 
     // 2026-10-26: fractional core — targets are hit exactly and small accounts can hold SPY.

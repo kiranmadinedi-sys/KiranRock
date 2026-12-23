@@ -1,0 +1,384 @@
+/**
+ * Core manual orders (2026-12-23, the owner's request): "Sell down to target" and "Buy up to target"
+ * buttons on the Core page, with the user's own limit price. Design: docs/DESIGN_CORE_SELL_DOWN_2026-12.md.
+ *
+ * Core still never trades on its own initiative for a SELL. A sale happens only when the account's own
+ * logged-in user previews it and confirms it. The server recomputes everything from live broker data at
+ * confirm time and never sells below target. It refuses if the numbers moved more than 5% from what the
+ * user saw.
+ */
+const axios = require('axios');
+const { query } = require('../config/database');
+const { logger } = require('../utils/logger');
+
+const MIN_ORDER_USD = 50;       // same floor as Core's daily buy
+const MAX_LIMIT_DEVIATION = 0.10; // fat-finger guard: limit within ±10% of the live quote
+const MAX_QTY_DRIFT = 0.05;     // confirm refused if the server's qty differs >5% from the preview
+const DAY_MS = 86400000;
+
+// ── Pure helpers (unit-tested) ────────────────────────────────────────────────
+
+const round4 = x => Math.floor(x * 10000 + 1e-9) / 10000;
+/** Valid price tick: whole cents at $1+, 4 decimals below $1 (Alpaca rejects sub-penny prices at $1+). */
+const roundPrice = x => (x >= 1 ? Math.round(x * 100) / 100 : Math.round(x * 10000) / 10000);
+
+/** Suggested limit: 0.5% through the quote, the same as the bot's own orders. */
+function suggestedLimit(side, quote) {
+    return roundPrice(quote * (side === 'sell' ? 0.995 : 1.005));
+}
+
+/** null when OK, else the reason the limit price is refused. */
+function checkLimit(limitPrice, quote) {
+    if (!(limitPrice > 0)) return 'Enter a limit price above $0.';
+    if (!(quote > 0)) return 'No live price for this stock right now — try again in a minute.';
+    const dev = Math.abs(limitPrice / quote - 1);
+    if (dev > MAX_LIMIT_DEVIATION) return `Limit $${limitPrice.toFixed(2)} is ${(dev * 100).toFixed(1)}% away from the live price $${quote.toFixed(2)} — keep it within ${MAX_LIMIT_DEVIATION * 100}%.`;
+    return null;
+}
+
+/**
+ * How much to sell so the holding comes down to its target — never below it.
+ * value = the core part's market value now; qty = shares held (core part).
+ */
+function planSell({ equity, targetPct, value, qty, limitPrice }) {
+    if (!(targetPct > 0)) return { ok: false, reason: 'Target is 0% (hold-only). Set a target above 0% to sell down to it; selling a whole holding is done in Alpaca.' };
+    if (!(equity > 0) || !(limitPrice > 0)) return { ok: false, reason: 'Account value or price unavailable.' };
+    const targetUsd = equity * targetPct / 100;
+    const excessUsd = value - targetUsd;
+    if (excessUsd < MIN_ORDER_USD) return { ok: false, reason: `Only $${Math.max(0, excessUsd).toFixed(2)} above target — below the $${MIN_ORDER_USD} minimum.`, targetUsd, excessUsd };
+    // Size at the higher of the limit and the value per share, so a fill at a better price still can't
+    // take the holding below target.
+    const perShare = qty > 0 ? Math.max(limitPrice, value / qty) : limitPrice;
+    let sellQty = round4(excessUsd / perShare);
+    sellQty = Math.min(sellQty, round4(qty));
+    if (!(sellQty > 0) || sellQty * limitPrice < MIN_ORDER_USD) return { ok: false, reason: `Order would be under the $${MIN_ORDER_USD} minimum.`, targetUsd, excessUsd };
+    return { ok: true, qty: sellQty, estProceeds: +(sellQty * limitPrice).toFixed(2), targetUsd: +targetUsd.toFixed(2), excessUsd: +excessUsd.toFixed(2) };
+}
+
+/**
+ * How much to buy toward target with the user's limit: capped by the gap, the cash above the reserve
+ * (plus any cash set aside from sales), and the platform's per-order cap.
+ */
+function planBuy({ equity, targetPct, value, cash, reservePct, heldCashUsd = 0, limitPrice, maxOrderUsd = Infinity }) {
+    if (!(targetPct > 0)) return { ok: false, reason: 'Target is 0% (hold-only) — raise the target to buy.' };
+    if (!(equity > 0) || !(limitPrice > 0)) return { ok: false, reason: 'Account value or price unavailable.' };
+    const targetUsd = equity * targetPct / 100;
+    const gapUsd = targetUsd - value;
+    if (gapUsd < MIN_ORDER_USD) return { ok: false, reason: `Only $${Math.max(0, gapUsd).toFixed(2)} below target — below the $${MIN_ORDER_USD} minimum.`, targetUsd, gapUsd };
+    const reserveUsd = equity * reservePct / 100 + Math.max(0, heldCashUsd);
+    const freeUsd = Math.max(0, (cash || 0) - reserveUsd);
+    const spend = Math.min(gapUsd, freeUsd, maxOrderUsd);
+    const qty = round4(spend / limitPrice);
+    if (!(qty > 0) || qty * limitPrice < MIN_ORDER_USD) {
+        return { ok: false, reason: `Not enough free cash: $${(cash || 0).toFixed(2)} cash, $${reserveUsd.toFixed(2)} kept as reserve${heldCashUsd > 0 ? ' (incl. cash set aside from sales)' : ''}.`, targetUsd, gapUsd, freeUsd };
+    }
+    return { ok: true, qty, estCost: +(qty * limitPrice).toFixed(2), targetUsd: +targetUsd.toFixed(2), gapUsd: +gapUsd.toFixed(2), freeUsd: +freeUsd.toFixed(2), limitedByCash: freeUsd < gapUsd };
+}
+
+/**
+ * FIFO lots for one symbol from broker activities (oldest first), then what selling `sellQty` realizes.
+ * events: [{ time, side:'buy'|'sell', qty, price|null }] — price null = transferred in, basis unknown.
+ */
+function fifoSale(events, sellQty, sellPrice, now = new Date()) {
+    const lots = [];
+    for (const e of [...events].sort((a, b) => (a.time < b.time ? -1 : 1))) {
+        if (e.side === 'buy') { lots.push({ qty: e.qty, price: e.price, time: e.time }); continue; }
+        let q = e.qty;
+        while (q > 1e-9 && lots.length) { const take = Math.min(q, lots[0].qty); lots[0].qty -= take; q -= take; if (lots[0].qty <= 1e-9) lots.shift(); }
+    }
+    let left = sellQty, shortTerm = 0, longTerm = 0, unknownQty = 0, lossLots = 0, newestSoldBuy = null;
+    const parts = [];
+    for (const l of lots) {
+        if (left <= 1e-9) break;
+        const take = Math.min(left, l.qty);
+        left -= take;
+        if (l.price == null) { unknownQty += take; parts.push({ qty: take, bought: l.time, basis: null }); continue; }
+        const pl = take * (sellPrice - l.price);
+        const long = (now - new Date(l.time)) / DAY_MS > 365;
+        if (long) longTerm += pl; else shortTerm += pl;
+        if (pl < 0) lossLots++;
+        if (!newestSoldBuy || l.time > newestSoldBuy) newestSoldBuy = l.time;
+        parts.push({ qty: take, bought: l.time, basis: l.price, pl: +pl.toFixed(2), longTerm: long });
+    }
+    // Not enough history to cover the sale (e.g. shares that arrived before the activity window).
+    if (left > 1e-6) unknownQty += left;
+    let longTermFrom = null;
+    if (newestSoldBuy) { const d = new Date(newestSoldBuy); d.setUTCFullYear(d.getUTCFullYear() + 1); d.setUTCDate(d.getUTCDate() + 1); longTermFrom = d.toISOString().slice(0, 10); }
+    return { shortTerm: +shortTerm.toFixed(2), longTerm: +longTerm.toFixed(2), unknownQty: round4(unknownQty), lossLots, parts, longTermFrom };
+}
+
+/** Wash-sale warning: a sold lot at a loss AND a buy of the same stock in the last 30 days. */
+function washSaleRisk(events, sale, now = new Date()) {
+    if (!sale.lossLots) return false;
+    return events.some(e => e.side === 'buy' && e.price != null && now - new Date(e.time) <= 30 * DAY_MS);
+}
+
+// ── I/O ───────────────────────────────────────────────────────────────────────
+
+let _ready = false;
+async function ensureTables() {
+    if (_ready) return;
+    await require('./coreHoldingsService').ensureTable();
+    await query(`ALTER TABLE core_settings ADD COLUMN IF NOT EXISTS held_cash_usd NUMERIC NOT NULL DEFAULT 0`);
+    await query(`
+        CREATE TABLE IF NOT EXISTS core_manual_orders (
+            id          SERIAL PRIMARY KEY,
+            user_id     TEXT        NOT NULL,
+            symbol      TEXT        NOT NULL,
+            et_date     DATE        NOT NULL,
+            side        TEXT        NOT NULL,
+            qty         NUMERIC     NOT NULL,
+            limit_price NUMERIC     NOT NULL,
+            keep_cash   BOOLEAN     NOT NULL DEFAULT false,
+            status      TEXT        NOT NULL,
+            order_id    TEXT,
+            filled_qty  NUMERIC,
+            filled_price NUMERIC,
+            detail      JSONB,
+            credited_usd NUMERIC    NOT NULL DEFAULT 0,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (user_id, symbol, et_date)
+        )`);
+    _ready = true;
+}
+
+const etDate = (now = new Date()) => now.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+
+async function getHeldCash(userId) {
+    await ensureTables();
+    const r = await query(`SELECT held_cash_usd::float AS v FROM core_settings WHERE user_id = $1`, [String(userId)]);
+    return r.rows[0]?.v || 0;
+}
+
+async function _addHeldCash(userId, usd) {
+    if (!(Math.abs(usd) > 0.005)) return;
+    await query(`INSERT INTO core_settings (user_id, held_cash_usd) VALUES ($1, GREATEST(0, $2::numeric))
+                 ON CONFLICT (user_id) DO UPDATE SET held_cash_usd = GREATEST(0, core_settings.held_cash_usd + $2::numeric), updated_at = NOW()`,
+        [String(userId), usd]);
+}
+
+/** Broker headers for this user's OWN keys. Refuses the shared fallback account. */
+async function _ownBroker(userId) {
+    const cr = await require('./userDatabaseService').getUserAlpacaCredentials(userId);
+    let allowed = cr.source === 'user' && !!cr.keyId;
+    if (!allowed && cr.source === 'env' && cr.isPaper !== false && cr.keyId) {
+        // The shared .env keys are the owner's paper account, traded as user CORE_MANUAL_SHARED_PAPER_USER
+        // ('user'). Other keyless logins also fall back to those keys, so only that one account may use them here.
+        const r = await query(`SELECT username FROM users WHERE id::text = $1`, [String(userId)]);
+        allowed = r.rows[0]?.username === (process.env.CORE_MANUAL_SHARED_PAPER_USER || 'user');
+    }
+    if (!allowed) { const e = new Error('Connect your own Alpaca account first — manual Core orders only run on your own account.'); e.status = 400; throw e; }
+    return { base: cr.isPaper === false ? 'https://api.alpaca.markets' : 'https://paper-api.alpaca.markets',
+        headers: { 'APCA-API-KEY-ID': cr.keyId, 'APCA-API-SECRET-KEY': cr.secretKey } };
+}
+
+/**
+ * "Keep as cash" uses REAL fill proceeds: a resting order adds cash as it fills; an unfilled or expired one
+ * adds nothing. Brings set-aside cash in line with the broker for this user's recent keep-cash sales.
+ */
+async function syncKeepCash(userId) {
+    await ensureTables();
+    const rows = (await query(
+        `SELECT id, order_id, credited_usd::float AS credited FROM core_manual_orders
+         WHERE user_id = $1 AND side = 'sell' AND keep_cash AND order_id IS NOT NULL
+           AND (status NOT IN ('filled','canceled','expired','rejected','failed') OR credited_usd = 0)
+           AND created_at > NOW() - INTERVAL '5 days'`,
+        [String(userId)])).rows;
+    if (!rows.length) return;
+    const { base, headers } = await _ownBroker(userId);
+    for (const r of rows) {
+        const o = (await axios.get(`${base}/v2/orders/${r.order_id}`, { headers, timeout: 15000 })).data;
+        const proceeds = (parseFloat(o.filled_qty) || 0) * (parseFloat(o.filled_avg_price) || 0);
+        await _addHeldCash(userId, proceeds - r.credited);
+        await query(`UPDATE core_manual_orders SET status = $2, filled_qty = $3, filled_price = $4, credited_usd = $5 WHERE id = $1`,
+            [r.id, o.status, parseFloat(o.filled_qty) || 0, parseFloat(o.filled_avg_price) || null, proceeds]);
+    }
+}
+
+async function releaseHeldCash(userId) {
+    await ensureTables();
+    await query(`UPDATE core_settings SET held_cash_usd = 0, updated_at = NOW() WHERE user_id = $1`, [String(userId)]);
+    logger.info('[CoreManual] Held cash released', { userId });
+    return { heldCashUsd: 0 };
+}
+
+/** This account's FILL + ACATS history for one symbol, as FIFO events. Paged; bounded. */
+async function _symbolEvents(userId, symbol) {
+    const { base, headers } = await _ownBroker(userId);
+    const out = [];
+    let token = null;
+    for (let page = 0; page < 60; page++) {
+        const params = { activity_types: 'FILL,ACATS', page_size: 100, direction: 'desc', ...(token ? { page_token: token } : {}) };
+        const rows = (await axios.get(`${base}/v2/account/activities`, { params, headers, timeout: 15000 })).data || [];
+        for (const a of rows) {
+            if (String(a.symbol || '').toUpperCase() !== symbol) continue;
+            if (a.activity_type === 'FILL') {
+                out.push({ time: a.transaction_time, side: a.side === 'buy' ? 'buy' : 'sell', qty: Math.abs(+a.qty), price: +a.price });
+            } else if (a.activity_type === 'ACATS' && +a.qty > 0 && /^ACAT Share For /i.test(a.description || '')) {
+                out.push({ time: `${a.date}T12:00:00Z`, side: 'buy', qty: +a.qty, price: null }); // transferred in: basis unknown here
+            }
+        }
+        if (rows.length < 100) break;
+        token = rows[rows.length - 1].id;
+    }
+    return out;
+}
+
+/** Live numbers for one Core symbol of this user's own account. */
+async function _context(userId, symbol) {
+    await _ownBroker(userId); // never the shared fallback account
+    const core = require('./coreHoldingsService');
+    const broker = require('./brokerService');
+    const rows = await core.getCoreRows(userId);
+    const row = rows.find(r => r.symbol === symbol);
+    if (!row) { const e = new Error(`${symbol} is not in your Core list.`); e.status = 400; throw e; }
+    const [acct, positions, settings, heldCashUsd] = await Promise.all([
+        broker.getAccountInfo(userId), broker.getPositions(userId), core.getSettings(userId), getHeldCash(userId)]);
+    const pos = positions.find(p => String(p.symbol).toUpperCase() === symbol);
+    let qty = pos ? parseFloat(pos.qty) || 0 : 0;
+    let value = pos ? parseFloat(pos.marketValue) || 0 : 0;
+    // Paper cash-sweep shares share the symbol but aren't core (same rule as rebalanceCore).
+    const addons = require('./coreAddonsService');
+    const { sweepQty } = await addons.getAddonSettings(userId).catch(() => ({ sweepQty: 0 }));
+    if (symbol === addons.SWEEP_SYMBOL && sweepQty > 0 && qty > 0) {
+        const px = value / qty; qty = Math.max(0, qty - sweepQty); value = qty * px;
+    }
+    const quote = await require('./dataProvider').getQuote(symbol).catch(() => null);
+    return { row, equity: acct.portfolioValue, cash: acct.cashBalance, qty, value, settings, heldCashUsd,
+        quote: quote?.price || (qty > 0 ? value / qty : 0) };
+}
+
+/** Below-target holdings Core would reinvest freed cash into (for the confirmation text). */
+async function _reinvestList(userId, equity) {
+    const core = require('./coreHoldingsService');
+    const positions = await require('./brokerService').getPositions(userId);
+    const mv = Object.fromEntries(positions.map(p => [String(p.symbol).toUpperCase(), parseFloat(p.marketValue) || 0]));
+    return (await core.getCoreRows(userId))
+        .filter(r => r.targetPct > 0)
+        .map(r => ({ symbol: r.symbol, gapUsd: +(equity * r.targetPct / 100 - (mv[r.symbol] || 0)).toFixed(2) }))
+        .filter(r => r.gapUsd >= MIN_ORDER_USD)
+        .sort((a, b) => b.gapUsd - a.gapUsd);
+}
+
+/** What a sell-down / buy-up would do right now. Places nothing. */
+async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date()) {
+    await ensureTables();
+    symbol = String(symbol || '').toUpperCase();
+    if (!['sell', 'buy'].includes(side)) { const e = new Error('side must be sell or buy'); e.status = 400; throw e; }
+    const { isMarketOpen } = require('../utils/marketCalendar');
+    const ctx = await _context(userId, symbol);
+    const limit = roundPrice(limitPrice != null && limitPrice !== '' ? Number(limitPrice) : suggestedLimit(side, ctx.quote));
+    const base = { symbol, side, quote: ctx.quote, limitPrice: limit, suggestedLimit: suggestedLimit(side, ctx.quote),
+        marketOpen: isMarketOpen(now), equity: ctx.equity, targetPct: ctx.row.targetPct, valueNow: +ctx.value.toFixed(2),
+        qtyHeld: ctx.qty, currentPct: ctx.equity ? +(ctx.value / ctx.equity * 100).toFixed(2) : null, heldCashUsd: ctx.heldCashUsd };
+    const limitErr = checkLimit(limit, ctx.quote);
+    if (limitErr) return { ...base, ok: false, reason: limitErr };
+    const done = await query(`SELECT side, status FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3`, [String(userId), symbol, etDate(now)]);
+    if (done.rows.length) return { ...base, ok: false, reason: `Already placed a Core ${done.rows[0].side} for ${symbol} today (${done.rows[0].status}). One manual order per stock per day.` };
+
+    if (side === 'sell') {
+        const plan = planSell({ equity: ctx.equity, targetPct: ctx.row.targetPct, value: ctx.value, qty: ctx.qty, limitPrice: limit });
+        if (!plan.ok) return { ...base, ...plan };
+        let tax = null, washSale = false;
+        try {
+            const events = await _symbolEvents(userId, symbol);
+            tax = fifoSale(events, plan.qty, limit, now);
+            washSale = washSaleRisk(events, tax, now);
+        } catch (err) { tax = { error: 'Tax estimate unavailable right now.' }; logger.debug('[CoreManual] Lots lookup failed', { userId, symbol, error: err.message }); }
+        const reinvest = await _reinvestList(userId, ctx.equity).catch(() => []);
+        return { ...base, ...plan, tax, washSale, reinvestInto: reinvest.filter(r => r.symbol !== symbol),
+            cancelNote: `Any open order on ${symbol} (for example a resting Core buy) is cancelled first, so the shares are free to sell.`,
+            fillNote: limit > ctx.quote ? 'Your limit is above the current price — it may not fill today. Unfilled shares expire at the close.' : null };
+    }
+    const maxOrderUsd = parseFloat(process.env.MAX_BOT_INVESTMENT_USD || '5000') * 0.98;
+    const plan = planBuy({ equity: ctx.equity, targetPct: ctx.row.targetPct, value: ctx.value, cash: ctx.cash,
+        reservePct: ctx.settings.cashReservePct, heldCashUsd: ctx.heldCashUsd, limitPrice: limit, maxOrderUsd });
+    if (!plan.ok) return { ...base, ...plan };
+    return { ...base, ...plan,
+        fillNote: limit < ctx.quote ? 'Your limit is below the current price — it may not fill today. Unfilled shares expire at the close.' : null };
+}
+
+/**
+ * Place the confirmed order. Body: { symbol, side, limitPrice, expectedQty, keepCash }.
+ * Recomputes from live data; refuses if closed, if the plan is no longer valid, or if the quantity moved >5%.
+ */
+async function execute(userId, { symbol, side, limitPrice, expectedQty, keepCash = false } = {}, now = new Date()) {
+    symbol = String(symbol || '').toUpperCase();
+    const fail = (msg, status = 400) => { const e = new Error(msg); e.status = status; throw e; };
+    if (!(Number(limitPrice) > 0)) fail('Enter a limit price.');
+    const p = await preview(userId, { symbol, side, limitPrice: Number(limitPrice) }, now);
+    if (!p.marketOpen) fail('The market is closed — manual Core orders run in regular hours only (9:30–4:00 ET).');
+    if (!p.ok) fail(p.reason || 'Order not possible right now.');
+    const exp = Number(expectedQty);
+    if (!(exp > 0) || Math.abs(p.qty - exp) / exp > MAX_QTY_DRIFT) {
+        fail(`Prices moved — the order is now ${p.qty} shares instead of ${exp}. Please review it again.`, 409);
+    }
+    const uid = String(userId), day = etDate(now);
+    // Claim the day's slot first (unique key) so a double-click can never place two orders.
+    try {
+        await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, detail)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'submitting', $8)`,
+            [uid, symbol, day, side, p.qty, p.limitPrice, !!keepCash && side === 'sell', JSON.stringify({ preview: { qty: p.qty, quote: p.quote, targetPct: p.targetPct, valueNow: p.valueNow } })]);
+    } catch (err) {
+        if (err.code === '23505') fail(`A Core order for ${symbol} was already placed today.`, 409);
+        throw err;
+    }
+    const broker = require('./brokerService');
+    const meta = { executedBy: 'CORE', limitPrice: p.limitPrice, idempotencyKey: `core-manual:${uid}:${symbol}:${day}:${side}`,
+        reason: side === 'sell' ? 'Core sell-down to target (user confirmed)' : 'Core buy-up to target (user confirmed)',
+        safetyOptions: { enforceNotionalLimit: false } };
+    let res;
+    const startedAt = new Date(Date.now() - 5000).toISOString();
+    try {
+        res = side === 'sell' ? await broker.sellMarket(userId, symbol, p.qty, meta) : await broker.buyMarket(userId, symbol, p.qty, meta);
+    } catch (err) {
+        // The order may have reached the broker (even filled) and only the app's own bookkeeping failed afterwards.
+        // Ask the broker before telling the user it failed.
+        let o = null;
+        try {
+            const { base, headers } = await _ownBroker(userId);
+            const list = (await axios.get(`${base}/v2/orders`, { headers, timeout: 15000,
+                params: { status: 'all', symbols: symbol, after: startedAt, limit: 10, direction: 'desc' } })).data || [];
+            o = list.find(x => x.side === side) || null;
+        } catch (_) { /* fall through: unknown */ }
+        if (!o) {
+            await query(`UPDATE core_manual_orders SET status = 'failed', detail = detail || $4 WHERE user_id = $1 AND symbol = $2 AND et_date = $3`,
+                [uid, symbol, day, JSON.stringify({ error: err.message })]);
+            logger.warn('[CoreManual] Order failed', { userId, symbol, side, error: err.message });
+            fail(`The order was not placed: ${err.message}`, 502);
+        }
+        logger.warn('[CoreManual] Order reached the broker but app bookkeeping failed — reconciler will record it', { userId, symbol, side, orderId: o.id, error: err.message });
+        res = { orderId: o.id, status: o.status, filledQty: parseFloat(o.filled_qty) || 0, filledAvgPrice: parseFloat(o.filled_avg_price) || null, bookkeepingError: err.message };
+    }
+    const status = res.status || 'submitted';
+    // From here on the order EXISTS at the broker: bookkeeping problems are logged, never reported as a failed order.
+    let heldCashUsd = p.heldCashUsd;
+    try {
+        await query(`UPDATE core_manual_orders SET status = $4, order_id = $5, filled_qty = $6, filled_price = $7 WHERE user_id = $1 AND symbol = $2 AND et_date = $3`,
+            [uid, symbol, day, status, res.orderId || null, res.filledQty || 0, res.filledAvgPrice || null]);
+        if (side === 'sell' && keepCash) {
+            // Only real fill proceeds are set aside; a resting order is topped up by syncKeepCash as it fills.
+            const proceeds = (res.filledQty || 0) * (res.filledAvgPrice || 0);
+            await _addHeldCash(uid, proceeds);
+            await query(`UPDATE core_manual_orders SET credited_usd = $4 WHERE user_id = $1 AND symbol = $2 AND et_date = $3`, [uid, symbol, day, proceeds]);
+        }
+        heldCashUsd = await getHeldCash(uid);
+    } catch (err) {
+        logger.error('[CoreManual] Order placed but bookkeeping failed — syncKeepCash will retry', { userId, symbol, side, orderId: res.orderId, error: err.message });
+    }
+    logger.info('[CoreManual] Order placed', { userId, symbol, side, qty: p.qty, limit: p.limitPrice, status, filledQty: res.filledQty, keepCash: !!keepCash });
+    const filledNow = (res.filledQty || 0) > 0;
+    const verb = side === 'sell' ? 'Sold' : 'Bought';
+    const msg = filledNow
+        ? `🏛️ *Core* — ${verb} ${res.filledQty} ${symbol} @ $${Number(res.filledAvgPrice).toFixed(2)} (your limit $${p.limitPrice.toFixed(2)}).`
+        : `🏛️ *Core* — ${side} order for ${p.qty} ${symbol} at limit $${p.limitPrice.toFixed(2)} submitted; not filled yet. It expires at today's close if it doesn't fill.`;
+    require('./telegramAlertService').sendMessage(userId, msg + (side === 'sell' && keepCash ? ` Proceeds are set aside as cash as the order fills (Core won't reinvest them).` : '')).catch(() => {});
+    return { ok: true, symbol, side, qty: p.qty, limitPrice: p.limitPrice, status, filledQty: res.filledQty || 0, filledAvgPrice: res.filledAvgPrice || null, heldCashUsd,
+        ...(res.bookkeepingError ? { note: 'The order reached the broker; the app will finish recording it within a few minutes.' } : {}) };
+}
+
+module.exports = {
+    preview, execute, releaseHeldCash, getHeldCash, syncKeepCash, ensureTables,
+    // pure, for tests
+    suggestedLimit, checkLimit, planSell, planBuy, fifoSale, washSaleRisk, roundPrice, MIN_ORDER_USD,
+};

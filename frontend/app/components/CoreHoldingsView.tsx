@@ -4,6 +4,8 @@ import React, { useEffect, useState } from 'react';
 import { getApiBaseUrl } from '../config';
 import CoreOrderDialog from './CoreOrderDialog';
 import CoreOrdersPanel from './CoreOrdersPanel';
+import CoreGuidance from './CoreGuidance';
+import CoreWatchlist from './CoreWatchlist';
 
 interface CoreHolding {
     symbol: string;
@@ -47,8 +49,11 @@ interface CoreStatus {
 
 interface EditRow { symbol: string; targetPct: string }
 
+// Negative amounts print as "−$10.14", not "$-10.14".
 const money = (v: number | null | undefined) =>
-    v == null ? '—' : `$${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    v == null ? '—' : `${v < -0.004 ? '−' : ''}$${Math.abs(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const pct1 = (v: number | null | undefined) => (v == null ? '—' : `${Number(v).toFixed(1)}%`);
+const num = (v: number) => v.toLocaleString(undefined, { maximumFractionDigits: 4 });
 
 export default function CoreHoldingsView() {
     const [status, setStatus] = useState<CoreStatus | null>(null);
@@ -174,7 +179,7 @@ export default function CoreHoldingsView() {
 
     const plPct = status.totals.cost > 0 ? status.totals.unrealizedPl / status.totals.cost * 100 : 0;
     const corePct = status.equity ? status.totals.value / status.equity * 100 : 0;
-    const input = 'w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-xl bg-white dark:bg-slate-800 text-slate-900 dark:text-white';
+    const inputBase = 'px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-xl bg-white dark:bg-slate-800 text-slate-900 dark:text-white';
 
     return (
         <div className="space-y-6">
@@ -188,9 +193,18 @@ export default function CoreHoldingsView() {
             <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-6">
                 <div className="flex items-center justify-between gap-4">
                     <div>
-                        <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Core Holdings</h2>
+                        <div className="flex items-center gap-2">
+                            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Overview</h2>
+                            <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${status.settings.enabled
+                                ? 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300'
+                                : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'}`}>
+                                {status.settings.enabled ? 'Core is ON' : 'Core is OFF'}
+                            </span>
+                        </div>
                         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                            Long-term positions for idle cash — {status.settings.enabled ? 'buying toward targets' : 'buying paused'}
+                            {status.settings.enabled
+                                ? 'Buys toward your targets once each trading day after 10:00 AM ET. Never sells by itself.'
+                                : 'Buying is paused. Shares already held are kept and stay protected from the swing bot.'}
                         </p>
                     </div>
                     <button
@@ -274,6 +288,93 @@ export default function CoreHoldingsView() {
                 })()}
             </div>
 
+            {/* Positions */}
+            {status.holdings.length > 0 && (
+                <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-6">
+                    <h3 className="text-md font-semibold text-slate-900 dark:text-white mb-4">Positions</h3>
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-sm whitespace-nowrap">
+                            <thead>
+                                <tr className="text-slate-500 dark:text-slate-400 text-xs uppercase tracking-wide">
+                                    <th className="pb-2 pr-4 text-left">Symbol</th>
+                                    <th className="pb-2 px-3 text-right">Target</th>
+                                    <th className="pb-2 px-3 text-right">Now</th>
+                                    <th className="pb-2 px-3 text-right">Shares</th>
+                                    <th className="pb-2 px-3 text-right">Avg price</th>
+                                    <th className="pb-2 px-3 text-right">Price</th>
+                                    <th className="pb-2 px-3 text-right">Value</th>
+                                    <th className="pb-2 px-3 text-right">P&amp;L</th>
+                                    <th className="pb-2 px-3 text-right">Dividends</th>
+                                    <th className="pb-2 px-3 text-left" title="US long-term holding period: held more than one year (first lot). Not tax advice.">Long-term from</th>
+                                    <th className="pb-2 pl-3 text-left" title="Manual orders with your own limit price. Core never sells by itself.">Trade</th>
+                                </tr>
+                            </thead>
+                            <tbody className="tabular-nums">
+                                {status.holdings.map(h => {
+                                    const plPctRow = h.avgPrice && h.qty > 0 ? h.unrealizedPl / (h.avgPrice * h.qty) * 100 : null;
+                                    return (
+                                    <tr key={h.symbol} className="border-t border-slate-100 dark:border-slate-700 text-slate-700 dark:text-slate-200">
+                                        <td className="py-2 pr-4 font-semibold text-slate-900 dark:text-white">{h.symbol}</td>
+                                        <td className="py-2 px-3 text-right">
+                                            <div>{pct1(h.targetPct)}{h.targetPct === 0 ? <span className="ml-1 text-xs text-slate-500">hold only</span> : null}</div>
+                                            {h.targetPct > 0 && <div className="text-xs text-slate-500 dark:text-slate-400">{money(h.targetUsd)}</div>}
+                                        </td>
+                                        <td className="py-2 px-3 text-right">{pct1(h.currentPct)}</td>
+                                        <td className="py-2 px-3 text-right">{num(h.qty)}</td>
+                                        <td className="py-2 px-3 text-right">{money(h.avgPrice)}</td>
+                                        <td className="py-2 px-3 text-right">{money(h.price)}</td>
+                                        <td className="py-2 px-3 text-right font-medium text-slate-900 dark:text-white">{money(h.value)}</td>
+                                        <td className={`py-2 px-3 text-right ${h.unrealizedPl >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                                            {h.qty > 0 ? <>
+                                                <div>{h.unrealizedPl > 0.004 ? '+' : ''}{money(h.unrealizedPl)}</div>
+                                                {plPctRow != null && <div className="text-xs">{plPctRow >= 0 ? '+' : '−'}{Math.abs(plPctRow).toFixed(1)}%</div>}
+                                            </> : '—'}
+                                        </td>
+                                        <td className="py-2 px-3 text-right">{money(status.addons?.dividends?.bySymbol?.[h.symbol] ?? 0)}</td>
+                                        <td className="py-2 px-3">{status.addons?.longTerm?.[h.symbol]?.longTermFrom ?? '—'}</td>
+                                        <td className="py-2 pl-3">
+                                            {h.targetPct > 0 && h.targetUsd != null && h.value - h.targetUsd >= 50 && (
+                                                <button onClick={() => setOrder({ symbol: h.symbol, side: 'sell' })}
+                                                    className="px-2 py-1 rounded-lg text-xs bg-red-100 text-red-700 hover:bg-red-200 dark:bg-red-900/40 dark:text-red-300">Sell down to target</button>
+                                            )}
+                                            {h.targetPct > 0 && h.targetUsd != null && h.targetUsd - h.value >= 50 && (
+                                                <button onClick={() => setOrder({ symbol: h.symbol, side: 'buy' })}
+                                                    className="px-2 py-1 rounded-lg text-xs bg-green-100 text-green-700 hover:bg-green-200 dark:bg-green-900/40 dark:text-green-300">Buy up to target</button>
+                                            )}
+                                        </td>
+                                    </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    </div>
+                    {(status.settings.heldCashUsd ?? 0) > 0.005 && (
+                        <div className="mt-3 flex items-center gap-3 text-sm text-slate-700 dark:text-slate-200">
+                            <span>Cash set aside from Core sales: <b>{money(status.settings.heldCashUsd ?? 0)}</b> — Core won&apos;t reinvest it.</span>
+                            <button onClick={releaseHeldCash} className="px-2 py-1 rounded-lg text-xs bg-slate-100 dark:bg-slate-700">Release</button>
+                        </div>
+                    )}
+                    {order && (
+                        <CoreOrderDialog symbol={order.symbol} side={order.side} onClose={() => setOrder(null)}
+                            onDone={msg => { setOrder(null); flash('success', msg, 9000); loadData(false); setOrdersKey(k => k + 1); }} />
+                    )}
+                    {(() => {
+                        const h = status.holdings.find(x => x.priceAsOf);
+                        if (!h?.priceAsOf) return null;
+                        const t = new Date(h.priceAsOf);
+                        return (
+                            <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                                Prices from {h.priceSource || 'broker'} as of {t.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}. All rows use the same moment.
+                                {' '}The watchlist uses each stock&apos;s last daily close, so its prices can differ from these.
+                            </p>
+                        );
+                    })()}
+                </div>
+            )}
+
+            {/* Core orders (2026-12-23): open orders with live status + Cancel, and history */}
+            <CoreOrdersPanel refreshKey={ordersKey} onChanged={(msg, ok) => { flash(ok ? 'success' : 'error', msg, 7000); loadData(false); }} />
+
             {/* Core vs SPY vs T-bills (2026-11-16) */}
             {bench && (
                 <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-6">
@@ -313,81 +414,9 @@ export default function CoreHoldingsView() {
                 </div>
             )}
 
-            {/* Positions */}
-            {status.holdings.length > 0 && (
-                <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-6">
-                    <h3 className="text-md font-semibold text-slate-900 dark:text-white mb-4">Positions</h3>
-                    <div className="overflow-x-auto">
-                        <table className="w-full text-sm">
-                            <thead>
-                                <tr className="text-left text-slate-500 dark:text-slate-400">
-                                    <th className="pb-2">Symbol</th>
-                                    <th className="pb-2">Target</th>
-                                    <th className="pb-2">Now</th>
-                                    <th className="pb-2">Shares</th>
-                                    <th className="pb-2">Avg Price</th>
-                                    <th className="pb-2">Price</th>
-                                    <th className="pb-2">Value</th>
-                                    <th className="pb-2">P&L</th>
-                                    <th className="pb-2">Dividends</th>
-                                    <th className="pb-2" title="US long-term holding period: held more than one year (first lot). Not tax advice.">Long-term from</th>
-                                    <th className="pb-2" title="Manual orders with your own limit price. Core never sells by itself.">Trade</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {status.holdings.map(h => (
-                                    <tr key={h.symbol} className="border-t border-slate-100 dark:border-slate-700">
-                                        <td className="py-2 font-medium text-slate-900 dark:text-white">{h.symbol}</td>
-                                        <td className="py-2">{h.targetPct}%{h.targetPct === 0 ? ' (hold only)' : ''} <span className="text-slate-400">{money(h.targetUsd)}</span></td>
-                                        <td className="py-2">{h.currentPct ?? '—'}%</td>
-                                        <td className="py-2">{h.qty}</td>
-                                        <td className="py-2">{money(h.avgPrice)}</td>
-                                        <td className="py-2">{money(h.price)}</td>
-                                        <td className="py-2">{money(h.value)}</td>
-                                        <td className={`py-2 ${h.unrealizedPl >= 0 ? 'text-green-600' : 'text-red-600'}`}>{h.qty > 0 ? money(h.unrealizedPl) : '—'}</td>
-                                        <td className="py-2">{money(status.addons?.dividends?.bySymbol?.[h.symbol] ?? 0)}</td>
-                                        <td className="py-2 whitespace-nowrap">{status.addons?.longTerm?.[h.symbol]?.longTermFrom ?? '—'}</td>
-                                        <td className="py-2 whitespace-nowrap">
-                                            {h.targetPct > 0 && h.targetUsd != null && h.value - h.targetUsd >= 50 && (
-                                                <button onClick={() => setOrder({ symbol: h.symbol, side: 'sell' })}
-                                                    className="px-2 py-1 rounded-lg text-xs bg-red-100 text-red-700 hover:bg-red-200 dark:bg-red-900/40 dark:text-red-300">Sell down to target</button>
-                                            )}
-                                            {h.targetPct > 0 && h.targetUsd != null && h.targetUsd - h.value >= 50 && (
-                                                <button onClick={() => setOrder({ symbol: h.symbol, side: 'buy' })}
-                                                    className="px-2 py-1 rounded-lg text-xs bg-green-100 text-green-700 hover:bg-green-200 dark:bg-green-900/40 dark:text-green-300">Buy up to target</button>
-                                            )}
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                    {(status.settings.heldCashUsd ?? 0) > 0.005 && (
-                        <div className="mt-3 flex items-center gap-3 text-sm text-slate-700 dark:text-slate-200">
-                            <span>Cash set aside from Core sales: <b>{money(status.settings.heldCashUsd ?? 0)}</b> — Core won&apos;t reinvest it.</span>
-                            <button onClick={releaseHeldCash} className="px-2 py-1 rounded-lg text-xs bg-slate-100 dark:bg-slate-700">Release</button>
-                        </div>
-                    )}
-                    {order && (
-                        <CoreOrderDialog symbol={order.symbol} side={order.side} onClose={() => setOrder(null)}
-                            onDone={msg => { setOrder(null); flash('success', msg, 9000); loadData(false); setOrdersKey(k => k + 1); }} />
-                    )}
-                    {(() => {
-                        const h = status.holdings.find(x => x.priceAsOf);
-                        if (!h?.priceAsOf) return null;
-                        const t = new Date(h.priceAsOf);
-                        return (
-                            <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                                Prices from {h.priceSource || 'broker'} as of {t.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}. All rows use the same moment.
-                                {' '}The watchlist uses each stock&apos;s last daily close, so its prices can differ from these.
-                            </p>
-                        );
-                    })()}
-                </div>
-            )}
-
-            {/* Core orders (2026-12-23): open orders with live status + Cancel, and history */}
-            <CoreOrdersPanel refreshKey={ordersKey} onChanged={(msg, ok) => { flash(ok ? 'success' : 'error', msg, 7000); loadData(false); }} />
+            {/* Guidance + watchlist (moved inside the view 2026-12-23 so the page reads top-down) */}
+            <CoreGuidance holdings={status.holdings} />
+            <CoreWatchlist />
 
             {/* Income, cash sweep, drawdown (2026-10-26) */}
             {status.addons && !status.addons.error && (
@@ -432,29 +461,59 @@ export default function CoreHoldingsView() {
                     Target = % of total account value. Set a stock to 0% to keep holding it without buying more.
                 </p>
 
-                <div className="space-y-3">
-                    {rows.map((r, i) => (
-                        <div key={i} className="grid grid-cols-12 gap-3 items-center">
-                            <input className={`${input} col-span-5`} placeholder="Symbol (e.g. SPY)" value={r.symbol} onChange={e => updateRow(i, 'symbol', e.target.value)} />
-                            <div className="col-span-5 flex items-center gap-2">
-                                <input type="number" min={0} max={status.limits.maxSinglePct} className={input} value={r.targetPct} onChange={e => updateRow(i, 'targetPct', e.target.value)} />
-                                <span className="text-sm text-slate-500">%</span>
-                            </div>
-                            <button onClick={() => removeRow(i)} className="col-span-2 px-3 py-2 rounded-xl text-sm bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200">Remove</button>
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                    <div>
+                        <table className="text-sm">
+                            <thead>
+                                <tr className="text-slate-500 dark:text-slate-400 text-xs uppercase tracking-wide">
+                                    <th className="pb-2 text-left">Stock</th>
+                                    <th className="pb-2 text-left">Target % of account</th>
+                                    <th className="pb-2"></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {rows.map((r, i) => (
+                                    <tr key={i}>
+                                        <td className="py-1 pr-3">
+                                            <input className={`${inputBase} w-28 uppercase`} placeholder="e.g. SPY" value={r.symbol} onChange={e => updateRow(i, 'symbol', e.target.value)} />
+                                        </td>
+                                        <td className="py-1 pr-3">
+                                            <div className="flex items-center gap-2">
+                                                <input type="number" min={0} max={status.limits.maxSinglePct} className={`${inputBase} w-24 text-right`} value={r.targetPct} onChange={e => updateRow(i, 'targetPct', e.target.value)} />
+                                                <span className="text-sm text-slate-500">%</span>
+                                            </div>
+                                        </td>
+                                        <td className="py-1 pl-2 text-left">
+                                            <button onClick={() => removeRow(i)} title={`Remove ${r.symbol || 'row'}`} className="text-xs text-red-600 hover:underline">Remove</button>
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                            <tfoot>
+                                <tr className="border-t border-slate-200 dark:border-slate-700">
+                                    <td className="pt-2 text-sm font-medium text-slate-700 dark:text-slate-300">Total</td>
+                                    <td className={`pt-2 text-sm font-semibold ${totalPct > maxTotal ? 'text-red-600' : 'text-slate-900 dark:text-white'}`} colSpan={2}>
+                                        {Math.round(totalPct * 100) / 100}% <span className="font-normal text-xs text-slate-500 dark:text-slate-400">(max {maxTotal}%, each stock up to {status.limits.maxSinglePct}%)</span>
+                                    </td>
+                                </tr>
+                            </tfoot>
+                        </table>
+                        {rows.length < status.limits.maxSymbols && (
+                            <button onClick={addRow} className="mt-3 px-3 py-1.5 rounded-lg text-sm bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200">+ Add stock</button>
+                        )}
+                    </div>
+
+                    <div>
+                        <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-2">Cash kept free for swing trading</label>
+                        <div className="flex items-center gap-2">
+                            <input type="number" min={10} max={80} className={`${inputBase} w-24 text-right`} value={reserve} onChange={e => { setReserve(e.target.value); setDirty(true); }} />
+                            <span className="text-sm text-slate-500">% of account</span>
                         </div>
-                    ))}
-                    {rows.length < status.limits.maxSymbols && (
-                        <button onClick={addRow} className="px-4 py-2 rounded-xl text-sm bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200">+ Add stock</button>
-                    )}
-                </div>
-
-                <div className={`mt-4 text-sm ${totalPct > maxTotal ? 'text-red-600' : 'text-slate-600 dark:text-slate-300'}`}>
-                    Total target: <b>{totalPct}%</b> of account (max {maxTotal}%, each stock up to {status.limits.maxSinglePct}%)
-                </div>
-
-                <div className="mt-4 max-w-xs">
-                    <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-2">Cash kept free for swing trading (%)</label>
-                    <input type="number" min={10} max={80} className={input} value={reserve} onChange={e => { setReserve(e.target.value); setDirty(true); }} />
+                        <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                            Core never buys into this cash. Between {10}% and {80}%.
+                            {(status.settings.heldCashUsd ?? 0) > 0.005 ? ` Cash set aside from Core sales (${money(status.settings.heldCashUsd ?? 0)}) is kept free on top of this.` : ''}
+                        </p>
+                    </div>
                 </div>
 
                 {removedHeld.length > 0 && (

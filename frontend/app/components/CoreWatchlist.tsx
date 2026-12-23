@@ -47,12 +47,12 @@ Paper: applied now. Live account: sends you an approval request.`, '5');
             setNotice(d.message); setError(null); call(base());
         } catch (e: any) { setError(e.message); }
     };
-    const money = (v: number | undefined) => (v == null ? '—' : `$${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`);
+    const money = (v: number | undefined) => (v == null ? '—' : `${v < 0 ? '−' : ''}$${Math.abs(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
 
     return (
-        <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-6 mt-6">
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">👀 Watchlist — today&apos;s entry check</h2>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mb-4">
+        <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-6">
+            <h3 className="text-md font-semibold text-slate-900 dark:text-white mb-1">Watchlist — today&apos;s entry check</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
                 Suggestions only — nothing is bought automatically. Checked every trading day at 10:15 AM ET.
                 A price drop is never treated as a buy signal: in our 2020–2026 test, buying these names on dips did no better than buying on any day.
                 Each dip is checked against the company&apos;s own usual P/E (a rough valuation gauge, not a fair-value estimate), growth, news and earnings timing.
@@ -67,21 +67,36 @@ Paper: applied now. Live account: sends you an approval request.`, '5');
             {notice && <div className="text-green-700 dark:text-green-400 mb-2">{notice}</div>}
             {!rows ? <div className="text-slate-500">Loading...</div> : (
                 <div className="overflow-x-auto"><table className="w-full text-sm">
-                    <thead><tr>{['Stock', 'Status', 'Why', 'Price', 'From 52w high', 'P/E vs usual', 'P/S · P/B · Op margin', 'Growth (rev / EPS)', 'Earnings', 'Data as of', ''].map(h => <th key={h} className="pb-2 text-left text-slate-500 dark:text-slate-400">{h}</th>)}</tr></thead>
+                    <thead><tr className="text-xs uppercase tracking-wide text-slate-500 dark:text-slate-400">{([
+                        ['Stock', 'left', ''], ['Status', 'left', 'Data date shown under the status'], ['Why', 'left', ''], ['Price', 'right', 'Last daily close'],
+                        ['From high', 'right', 'Distance below the 52-week high'], ['P/E vs usual', 'right', 'Current P/E vs the company’s own usual P/E'],
+                        ['P/S · P/B · Margin', 'left', 'Price/sales · price/book · operating margin'], ['Growth rev / EPS', 'left', 'Revenue / earnings-per-share growth'],
+                        ['Earnings', 'left', 'Next earnings date'], ['', 'right', ''],
+                    ] as [string, string, string][]).map(([h, align, tip], i) =>
+                        <th key={i} title={tip || undefined} className={`pb-2 pr-3 whitespace-nowrap ${align === 'right' ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
                     <tbody>{rows.map(r => (
                         <tr key={r.symbol} className="border-t border-slate-100 dark:border-slate-700 align-top">
-                            <td className="py-2 font-medium text-slate-900 dark:text-white">{r.symbol}{r.inCore ? <span className="ml-1 text-xs text-slate-500">(in core)</span> : null}</td>
-                            <td className="py-2"><span className={`px-2 py-0.5 rounded-full text-xs whitespace-nowrap ${STATUS_STYLE[r.status] || 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300'}`}>{r.status}</span></td>
-                            <td className="py-2 text-slate-700 dark:text-slate-300">{(r.reasons || []).join(' · ')}</td>
-                            <td className="py-2">{money(r.price)}</td>
-                            <td className="py-2 whitespace-nowrap" title={r.hi52 ? `52w high ${money(r.hi52)} on ${r.hi52Date}` : ''}>{r.ddPct == null ? '—' : `−${Number(r.ddPct).toFixed(1)}%`}</td>
-                            <td className="py-2 whitespace-nowrap" title={r.valuation?.pe ? `P/E ${r.valuation.pe.toFixed(1)} vs usual ${r.valuation.usualPe?.toFixed(1) ?? '?'} · forward P/E ${r.valuation.forwardPe?.toFixed(1) ?? '?'}` : ''}>{pct(r.valuation?.peVsUsualPct)}</td>
-                            <td className="py-2 whitespace-nowrap" title="Price to sales · price to book · operating margin (Finnhub, trailing 12 months). Shown for context; not used in the status.">{ratio(r.valuation?.ps)} · {ratio(r.valuation?.pb)} · {r.valuation?.operatingMarginPct == null ? '—' : `${Number(r.valuation.operatingMarginPct).toFixed(0)}%`}</td>
-                            <td className="py-2 whitespace-nowrap">{pct(r.valuation?.revenueGrowthPct)} / {pct(r.valuation?.epsGrowthPct)}</td>
-                            <td className="py-2 whitespace-nowrap">{r.earningsDate || (r.earningsKnown ? 'none soon' : '—')}</td>
-                            <td className="py-2 whitespace-nowrap text-xs text-slate-500" title={r.sources || ''}>{r.asOf || '—'}</td>
-                            <td className="py-2 text-right whitespace-nowrap">{!r.inCore && <button className="text-xs text-blue-600 hover:underline mr-3" onClick={() => addToCore(r.symbol)}>add to core</button>}<button className="text-xs text-red-600 hover:underline"
-                                onClick={() => call(`${base()}/${r.symbol}`, { method: 'DELETE' })}>remove</button></td>
+                            <td className="py-2 pr-3 whitespace-nowrap">
+                                <div className="font-semibold text-slate-900 dark:text-white">{r.symbol}</div>
+                                {r.inCore ? <div className="text-xs text-slate-500 dark:text-slate-400">in core</div> : null}
+                            </td>
+                            <td className="py-2 pr-3">
+                                <span className={`px-2 py-0.5 rounded-full text-xs whitespace-nowrap ${STATUS_STYLE[r.status] || 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300'}`}>{r.status}</span>
+                                <div className="mt-1 text-xs text-slate-400 whitespace-nowrap" title={r.sources || ''}>as of {r.asOf || '—'}</div>
+                            </td>
+                            <td className="py-2 pr-3 min-w-[13rem] text-slate-700 dark:text-slate-300">{(r.reasons || []).join(' · ')}</td>
+                            <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums">{money(r.price)}</td>
+                            <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums" title={r.hi52 ? `52w high ${money(r.hi52)} on ${r.hi52Date}` : ''}>{r.ddPct == null ? '—' : `−${Number(r.ddPct).toFixed(1)}%`}</td>
+                            <td className="py-2 pr-3 text-right whitespace-nowrap tabular-nums" title={r.valuation?.pe ? `P/E ${r.valuation.pe.toFixed(1)} vs usual ${r.valuation.usualPe?.toFixed(1) ?? '?'} · forward P/E ${r.valuation.forwardPe?.toFixed(1) ?? '?'}` : ''}>{pct(r.valuation?.peVsUsualPct)}</td>
+                            <td className="py-2 pr-3 whitespace-nowrap" title="Price to sales · price to book · operating margin (Finnhub, trailing 12 months). Shown for context; not used in the status.">{ratio(r.valuation?.ps)} · {ratio(r.valuation?.pb)} · {r.valuation?.operatingMarginPct == null ? '—' : `${Number(r.valuation.operatingMarginPct).toFixed(0)}%`}</td>
+                            <td className="py-2 pr-3 whitespace-nowrap">{pct(r.valuation?.revenueGrowthPct)} / {pct(r.valuation?.epsGrowthPct)}</td>
+                            <td className="py-2 pr-3 whitespace-nowrap">{r.earningsDate || (r.earningsKnown ? 'none soon' : '—')}</td>
+                            <td className="py-2 text-right whitespace-nowrap">
+                                <div className="flex flex-col items-end gap-1">
+                                    {!r.inCore && <button className="text-xs text-blue-600 hover:underline" onClick={() => addToCore(r.symbol)}>add to core</button>}
+                                    <button className="text-xs text-red-600 hover:underline" onClick={() => call(`${base()}/${r.symbol}`, { method: 'DELETE' })}>remove</button>
+                                </div>
+                            </td>
                         </tr>))}
                     </tbody>
                 </table></div>

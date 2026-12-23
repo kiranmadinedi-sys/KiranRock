@@ -136,9 +136,13 @@ async function ensureTables() {
             filled_price NUMERIC,
             detail      JSONB,
             credited_usd NUMERIC    NOT NULL DEFAULT 0,
+            notified_status TEXT,
             created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             UNIQUE (user_id, symbol, et_date)
         )`);
+    await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS notified_status TEXT`);
+    // Rows from before the watcher existed: their placing message already went out — start from their current state.
+    await query(`UPDATE core_manual_orders SET notified_status = status WHERE notified_status IS NULL AND status <> 'submitting'`);
     _ready = true;
 }
 
@@ -181,7 +185,8 @@ async function syncKeepCash(userId) {
     const rows = (await query(
         `SELECT id, order_id, credited_usd::float AS credited FROM core_manual_orders
          WHERE user_id = $1 AND side = 'sell' AND keep_cash AND order_id IS NOT NULL
-           AND (status NOT IN ('filled','canceled','expired','rejected','failed') OR credited_usd = 0)
+           AND (status NOT IN ('filled','canceled','expired','rejected','failed') OR credited_usd = 0
+                OR credited_usd < COALESCE(filled_qty * filled_price, 0) - 0.01)
            AND created_at > NOW() - INTERVAL '5 days'`,
         [String(userId)])).rows;
     if (!rows.length) return;
@@ -354,7 +359,7 @@ async function execute(userId, { symbol, side, limitPrice, expectedQty, keepCash
     // From here on the order EXISTS at the broker: bookkeeping problems are logged, never reported as a failed order.
     let heldCashUsd = p.heldCashUsd;
     try {
-        await query(`UPDATE core_manual_orders SET status = $4, order_id = $5, filled_qty = $6, filled_price = $7 WHERE user_id = $1 AND symbol = $2 AND et_date = $3`,
+        await query(`UPDATE core_manual_orders SET status = $4, order_id = $5, filled_qty = $6, filled_price = $7, notified_status = $4 WHERE user_id = $1 AND symbol = $2 AND et_date = $3`,
             [uid, symbol, day, status, res.orderId || null, res.filledQty || 0, res.filledAvgPrice || null]);
         if (side === 'sell' && keepCash) {
             // Only real fill proceeds are set aside; a resting order is topped up by syncKeepCash as it fills.
@@ -377,7 +382,95 @@ async function execute(userId, { symbol, side, limitPrice, expectedQty, keepCash
         ...(res.bookkeepingError ? { note: 'The order reached the broker; the app will finish recording it within a few minutes.' } : {}) };
 }
 
+const FINAL = new Set(['filled', 'canceled', 'expired', 'rejected', 'failed', 'done_for_day']);
+
+/** Refresh not-yet-final rows of this user from the broker (status, filled qty/price). Returns rows that changed. */
+async function _refreshOpen(userId) {
+    await ensureTables();
+    const rows = (await query(
+        `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS "limitPrice", status, order_id, notified_status
+         FROM core_manual_orders WHERE user_id = $1 AND order_id IS NOT NULL
+           AND status NOT IN ('filled','canceled','expired','rejected','failed') AND created_at > NOW() - INTERVAL '10 days'`,
+        [String(userId)])).rows;
+    if (!rows.length) return [];
+    const { base, headers } = await _ownBroker(userId);
+    const changed = [];
+    for (const r of rows) {
+        const o = (await axios.get(`${base}/v2/orders/${r.order_id}`, { headers, timeout: 15000 })).data;
+        const fq = parseFloat(o.filled_qty) || 0, fp = parseFloat(o.filled_avg_price) || null;
+        await query(`UPDATE core_manual_orders SET status = $2, filled_qty = $3, filled_price = $4 WHERE id = $1`, [r.id, o.status, fq, fp]);
+        if (o.status !== r.status) changed.push({ ...r, status: o.status, filledQty: fq, filledPrice: fp });
+    }
+    return changed;
+}
+
+/** The Core page's order list: open orders (live status) and history, newest first. */
+async function listOrders(userId) {
+    await ensureTables();
+    try { await _refreshOpen(userId); } catch (err) { logger.debug('[CoreManual] Live refresh failed', { userId, error: err.message }); }
+    const r = await query(
+        `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS "limitPrice", keep_cash AS "keepCash", status,
+                filled_qty::float AS "filledQty", filled_price::float AS "filledPrice", created_at AS "createdAt", et_date::text AS "etDate"
+         FROM core_manual_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [String(userId)]);
+    return r.rows.map(x => ({ ...x, open: !FINAL.has(x.status) }));
+}
+
+/** Cancel one of this user's own open Core orders. */
+async function cancelOrder(userId, id) {
+    await ensureTables();
+    const r = (await query(`SELECT id, symbol, side, status, order_id FROM core_manual_orders WHERE id = $1 AND user_id = $2`, [Number(id), String(userId)])).rows[0];
+    if (!r) { const e = new Error('Order not found.'); e.status = 404; throw e; }
+    if (!r.order_id || FINAL.has(r.status)) { const e = new Error(`This order is already ${r.status}.`); e.status = 400; throw e; }
+    const { base, headers } = await _ownBroker(userId);
+    try {
+        await axios.delete(`${base}/v2/orders/${r.order_id}`, { headers, timeout: 15000 });
+    } catch (err) {
+        // 422 = no longer cancelable (it just filled or expired) — refresh and report the real state.
+        await _refreshOpen(userId).catch(() => {});
+        const now = (await query(`SELECT status FROM core_manual_orders WHERE id = $1`, [r.id])).rows[0]?.status;
+        const e = new Error(`Could not cancel — the order is now ${now || 'unknown'}.`); e.status = 409; throw e;
+    }
+    await _refreshOpen(userId).catch(() => {});
+    logger.info('[CoreManual] Order cancel requested', { userId, symbol: r.symbol, side: r.side, orderId: r.order_id });
+    return { ok: true, orders: await listOrders(userId) };
+}
+
+/**
+ * Scheduler tick (every 5 min, 24/7 is fine — it only reads rows that are still open): tells each user by Telegram
+ * when a resting Core order fills, partly fills, expires or is canceled, and tops up "keep as cash".
+ */
+async function runOrderWatchTick() {
+    await ensureTables();
+    const users = (await query(
+        `SELECT DISTINCT user_id FROM core_manual_orders
+         WHERE order_id IS NOT NULL AND created_at > NOW() - INTERVAL '10 days'
+           AND (status NOT IN ('filled','canceled','expired','rejected','failed') OR COALESCE(notified_status,'') <> status)`)).rows;
+    for (const { user_id: uid } of users) {
+        try {
+            await _refreshOpen(uid);
+            await syncKeepCash(uid).catch(() => {});
+            const rows = (await query(
+                `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS lim, status, filled_qty::float AS fq, filled_price::float AS fp, notified_status
+                 FROM core_manual_orders WHERE user_id = $1 AND order_id IS NOT NULL AND created_at > NOW() - INTERVAL '10 days'
+                   AND COALESCE(notified_status,'') <> status`, [uid])).rows;
+            for (const r of rows) {
+                let msg = null;
+                if (r.status === 'filled') msg = `🏛️ *Core* — your ${r.side} order filled: ${r.fq} ${r.symbol} @ $${Number(r.fp).toFixed(2)} (limit $${r.lim.toFixed(2)}).`;
+                else if (r.status === 'partially_filled') msg = `🏛️ *Core* — your ${r.side} order for ${r.symbol} is partly filled: ${r.fq} of ${r.qty} @ $${Number(r.fp).toFixed(2)}.`;
+                else if (r.status === 'expired') msg = `🏛️ *Core* — your ${r.side} order for ${r.qty} ${r.symbol} at limit $${r.lim.toFixed(2)} expired at the close${r.fq > 0 ? ` (${r.fq} filled @ $${Number(r.fp).toFixed(2)})` : ' unfilled'}.`;
+                else if (r.status === 'rejected') msg = `🏛️ *Core* — the broker rejected your ${r.side} order for ${r.symbol}. Nothing was traded.`;
+                else if (r.status === 'canceled') msg = `🏛️ *Core* — your ${r.side} order for ${r.symbol} was canceled${r.fq > 0 ? ` (${r.fq} filled @ $${Number(r.fp).toFixed(2)} before that)` : ''}.`;
+                await query(`UPDATE core_manual_orders SET notified_status = $2 WHERE id = $1`, [r.id, r.status]); // quiet states (new, accepted…) just advance
+                if (msg) require('./telegramAlertService').sendMessage(uid, msg).catch(() => {});
+            }
+        } catch (err) {
+            logger.warn('[CoreManual] Order watch failed', { userId: uid, error: err.message });
+        }
+    }
+}
+
 module.exports = {
+    listOrders, cancelOrder, runOrderWatchTick,
     preview, execute, releaseHeldCash, getHeldCash, syncKeepCash, ensureTables,
     // pure, for tests
     suggestedLimit, checkLimit, planSell, planBuy, fifoSale, washSaleRisk, roundPrice, MIN_ORDER_USD,

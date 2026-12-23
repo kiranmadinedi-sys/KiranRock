@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { getApiBaseUrl } from '../config';
 import CoreOrderDialog from './CoreOrderDialog';
+import CoreOrdersPanel from './CoreOrdersPanel';
 
 interface CoreHolding {
     symbol: string;
@@ -61,6 +62,7 @@ export default function CoreHoldingsView() {
     const [saving, setSaving] = useState(false);
     const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
     const [order, setOrder] = useState<{ symbol: string; side: 'sell' | 'buy' } | null>(null);
+    const [ordersKey, setOrdersKey] = useState(0);
 
     const authHeaders = () => ({ 'Authorization': `Bearer ${localStorage.getItem('token')}`, 'Content-Type': 'application/json' });
 
@@ -368,7 +370,7 @@ export default function CoreHoldingsView() {
                     )}
                     {order && (
                         <CoreOrderDialog symbol={order.symbol} side={order.side} onClose={() => setOrder(null)}
-                            onDone={msg => { setOrder(null); flash('success', msg, 9000); loadData(false); }} />
+                            onDone={msg => { setOrder(null); flash('success', msg, 9000); loadData(false); setOrdersKey(k => k + 1); }} />
                     )}
                     {(() => {
                         const h = status.holdings.find(x => x.priceAsOf);
@@ -383,6 +385,9 @@ export default function CoreHoldingsView() {
                     })()}
                 </div>
             )}
+
+            {/* Core orders (2026-12-23): open orders with live status + Cancel, and history */}
+            <CoreOrdersPanel refreshKey={ordersKey} onChanged={(msg, ok) => { flash(ok ? 'success' : 'error', msg, 7000); loadData(false); }} />
 
             {/* Income, cash sweep, drawdown (2026-10-26) */}
             {status.addons && !status.addons.error && (

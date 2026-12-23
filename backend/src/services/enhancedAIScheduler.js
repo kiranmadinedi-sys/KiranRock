@@ -1735,6 +1735,9 @@ function startScheduler() {
         require('./coreHoldingsService').runDailyRebalance().catch(err =>
             console.warn('[Core] Rebalance tick failed:', err.message)
         );                                 // ~10:00 ET trading days: buy core holdings toward target (CORE_HOLDINGS_USER_IDS only)
+        require('./coreManualOrderService').runOrderWatchTick().catch(err =>
+            console.warn('[CoreManual] Order watch tick failed:', err.message)
+        );                                 // every tick: Telegram when a resting manual Core order fills/expires; keep-cash top-up
         require('./selectionExperimentService').runDailyPickLog().catch(err =>
             console.warn('[SelectionExperiment] Pick log tick failed:', err.message)
         );                                 // 9:35 AM ET trading days: Phase 1 control-vs-oversold picks

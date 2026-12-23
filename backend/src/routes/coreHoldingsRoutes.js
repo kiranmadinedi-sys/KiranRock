@@ -99,6 +99,14 @@ router.post('/manual/order', async (req, res) => {
         res.json(await manual.execute(req.userId, { symbol, side, limitPrice, expectedQty, keepCash: keepCash === true }));
     } catch (error) { res.status(error.status || 500).json({ error: error.message }); }
 });
+router.get('/manual/orders', async (req, res) => {
+    try { res.json({ orders: await manual.listOrders(req.userId) }); }
+    catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+});
+router.post('/manual/orders/:id/cancel', async (req, res) => {
+    try { res.json(await manual.cancelOrder(req.userId, req.params.id)); }
+    catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+});
 router.post('/manual/release-cash', async (req, res) => {
     try { res.json(await manual.releaseHeldCash(req.userId)); }
     catch (error) { res.status(error.status || 500).json({ error: error.message }); }

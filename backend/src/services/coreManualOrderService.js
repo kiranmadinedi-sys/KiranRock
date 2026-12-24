@@ -107,6 +107,69 @@ function fifoSale(events, sellQty, sellPrice, now = new Date()) {
     return { shortTerm: +shortTerm.toFixed(2), longTerm: +longTerm.toFixed(2), unknownQty: round4(unknownQty), lossLots, parts, longTermFrom };
 }
 
+// ── Scheduling (2026-12-24, the owner's request) ─────────────────────────────
+// "Place the order any time; the app sends it in market hours." The order is kept in the app (status
+// 'scheduled') and sent by the scheduler tick at its time, after re-running every check on live prices.
+const OPEN_MIN = 9 * 60 + 30;
+const OPEN_DELAY_MIN = 5;        // "at the open" = 9:35 ET: skip the jumpiest first minutes
+const LAST_SEND_BEFORE_CLOSE_MIN = 15; // a chosen time must leave the order some time to fill
+
+const _isTradingDay = dayStr => {
+    const { NYSE_HOLIDAYS } = require('../utils/marketCalendar');
+    const dow = new Date(`${dayStr}T12:00:00Z`).getUTCDay();
+    return dow !== 0 && dow !== 6 && !NYSE_HOLIDAYS.has(dayStr);
+};
+const _closeMin = dayStr => require('../utils/marketCalendar').marketCloseMinutesET(new Date(`${dayStr}T17:00:00Z`));
+const _etMinutes = now => {
+    const p = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: 'numeric', hour12: false }).formatToParts(now);
+    return (+p.find(x => x.type === 'hour').value % 24) * 60 + +p.find(x => x.type === 'minute').value;
+};
+/** A moment on an ET calendar day, `min` minutes after ET midnight. */
+const _etAt = (dayStr, min) => new Date(require('../utils/marketCalendar').etMidnight(new Date(`${dayStr}T12:00:00Z`)).getTime() + min * 60000);
+const _fmtMin = m => `${((Math.floor(m / 60) + 11) % 12) + 1}:${String(m % 60).padStart(2, '0')} ${m >= 720 ? 'PM' : 'AM'}`;
+
+/** The session an order made now belongs to: today until today's close, else the next trading day. */
+function nextSessionDay(now = new Date()) {
+    let day = etDate(now);
+    if (_isTradingDay(day) && _etMinutes(now) < _closeMin(day)) return day;
+    const d = new Date(`${day}T12:00:00Z`);
+    do { d.setUTCDate(d.getUTCDate() + 1); day = d.toISOString().slice(0, 10); } while (!_isTradingDay(day));
+    return day;
+}
+
+/** Session facts for the dialog: which day, open/close (ET), early close. */
+function sessionInfo(now = new Date()) {
+    const day = nextSessionDay(now);
+    const closeMin = _closeMin(day);
+    return { day, openEt: _fmtMin(OPEN_MIN), closeEt: _fmtMin(closeMin), earlyClose: closeMin < 16 * 60,
+        atOpenEt: _fmtMin(OPEN_MIN + OPEN_DELAY_MIN), latestEt: _fmtMin(closeMin - LAST_SEND_BEFORE_CLOSE_MIN) };
+}
+
+/**
+ * When a scheduled order is sent. when = 'open' (9:35 ET of the session) or 'HH:MM' (24h, ET) within the
+ * session and at least 15 minutes before its close. Returns { day, runAt } or { error }.
+ */
+function resolveRunAt(when, now = new Date()) {
+    const day = nextSessionDay(now);
+    const closeMin = _closeMin(day);
+    let min;
+    if (!when || when === 'open') min = OPEN_MIN + OPEN_DELAY_MIN;
+    else {
+        const m = /^(\d{1,2}):(\d{2})$/.exec(String(when));
+        if (!m || +m[1] > 23 || +m[2] > 59) return { error: 'Pick a time like 10:30 (Eastern Time).' };
+        min = +m[1] * 60 + +m[2];
+        if (min < OPEN_MIN || min > closeMin - LAST_SEND_BEFORE_CLOSE_MIN) {
+            return { error: `Pick a time between ${_fmtMin(OPEN_MIN)} and ${_fmtMin(closeMin - LAST_SEND_BEFORE_CLOSE_MIN)} ET${closeMin < 960 ? ' (early close that day)' : ''}.` };
+        }
+    }
+    let runAt = _etAt(day, min);
+    if (runAt < now) {
+        if (when && when !== 'open') return { error: `${_fmtMin(min)} ET has already passed today — pick a later time.` };
+        runAt = now; // "at the open" after 9:35 = right away (only reachable when the market is open)
+    }
+    return { day, runAt, runAtEt: _fmtMin(min) };
+}
+
 /** Wash-sale warning: a sold lot at a loss AND a buy of the same stock in the last 30 days. */
 function washSaleRisk(events, sale, now = new Date()) {
     if (!sale.lossLots) return false;
@@ -141,6 +204,7 @@ async function ensureTables() {
             UNIQUE (user_id, symbol, et_date)
         )`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS notified_status TEXT`);
+    await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS run_at TIMESTAMPTZ`); // scheduled orders: when to send
     // Rows from before the watcher existed: their placing message already went out — start from their current state.
     await query(`UPDATE core_manual_orders SET notified_status = status WHERE notified_status IS NULL AND status <> 'submitting'`);
     _ready = true;
@@ -266,20 +330,24 @@ async function _reinvestList(userId, equity) {
 }
 
 /** What a sell-down / buy-up would do right now. Places nothing. */
-async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date()) {
+async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date(), { excludeId = null } = {}) {
     await ensureTables();
     symbol = String(symbol || '').toUpperCase();
     if (!['sell', 'buy'].includes(side)) { const e = new Error('side must be sell or buy'); e.status = 400; throw e; }
     const { isMarketOpen } = require('../utils/marketCalendar');
     const ctx = await _context(userId, symbol);
     const limit = roundPrice(limitPrice != null && limitPrice !== '' ? Number(limitPrice) : suggestedLimit(side, ctx.quote));
+    const session = sessionInfo(now);
     const base = { symbol, side, quote: ctx.quote, limitPrice: limit, suggestedLimit: suggestedLimit(side, ctx.quote),
-        marketOpen: isMarketOpen(now), equity: ctx.equity, targetPct: ctx.row.targetPct, valueNow: +ctx.value.toFixed(2),
+        marketOpen: isMarketOpen(now), session, equity: ctx.equity, targetPct: ctx.row.targetPct, valueNow: +ctx.value.toFixed(2),
         qtyHeld: ctx.qty, currentPct: ctx.equity ? +(ctx.value / ctx.equity * 100).toFixed(2) : null, heldCashUsd: ctx.heldCashUsd };
     const limitErr = checkLimit(limit, ctx.quote);
     if (limitErr) return { ...base, ok: false, reason: limitErr };
-    const done = await query(`SELECT side, status FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3`, [String(userId), symbol, etDate(now)]);
-    if (done.rows.length) return { ...base, ok: false, reason: `Already placed a Core ${done.rows[0].side} for ${symbol} today (${done.rows[0].status}). One manual order per stock per day.` };
+    // One order per stock per trading day — the day the order runs in (tonight's order counts for the next session).
+    const done = await query(`SELECT side, status FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3 AND ($4::int IS NULL OR id <> $4::int)
+                                 AND NOT (order_id IS NULL AND status IN ('canceled','skipped','expired','failed'))`,
+        [String(userId), symbol, session.day, excludeId]);
+    if (done.rows.length) return { ...base, ok: false, reason: `There is already a Core ${done.rows[0].side} for ${symbol} on ${session.day} (${done.rows[0].status}). One manual order per stock per day.` };
 
     if (side === 'sell') {
         const plan = planSell({ equity: ctx.equity, targetPct: ctx.row.targetPct, value: ctx.value, qty: ctx.qty, limitPrice: limit });
@@ -312,25 +380,66 @@ async function execute(userId, { symbol, side, limitPrice, expectedQty, keepCash
     const fail = (msg, status = 400) => { const e = new Error(msg); e.status = status; throw e; };
     if (!(Number(limitPrice) > 0)) fail('Enter a limit price.');
     const p = await preview(userId, { symbol, side, limitPrice: Number(limitPrice) }, now);
-    if (!p.marketOpen) fail('The market is closed — manual Core orders run in regular hours only (9:30–4:00 ET).');
+    if (!p.marketOpen) fail('The market is closed — use "Schedule" to send this order when the market opens.');
     if (!p.ok) fail(p.reason || 'Order not possible right now.');
     const exp = Number(expectedQty);
     if (!(exp > 0) || Math.abs(p.qty - exp) / exp > MAX_QTY_DRIFT) {
         fail(`Prices moved — the order is now ${p.qty} shares instead of ${exp}. Please review it again.`, 409);
     }
-    const uid = String(userId), day = etDate(now);
+    const uid = String(userId), day = p.session.day;
     // Claim the day's slot first (unique key) so a double-click can never place two orders.
+    // An order that never reached the broker (canceled before sending, not sent, failed) does not use up the day.
+    await query(`DELETE FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3 AND order_id IS NULL AND status IN ('canceled','skipped','expired','failed')`, [uid, symbol, day]);
+    let rowId;
     try {
-        await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, detail)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'submitting', $8)`,
-            [uid, symbol, day, side, p.qty, p.limitPrice, !!keepCash && side === 'sell', JSON.stringify({ preview: { qty: p.qty, quote: p.quote, targetPct: p.targetPct, valueNow: p.valueNow } })]);
+        rowId = (await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, detail)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'submitting', $8) RETURNING id`,
+            [uid, symbol, day, side, p.qty, p.limitPrice, !!keepCash && side === 'sell', JSON.stringify({ preview: { qty: p.qty, quote: p.quote, targetPct: p.targetPct, valueNow: p.valueNow } })])).rows[0].id;
     } catch (err) {
         if (err.code === '23505') fail(`A Core order for ${symbol} was already placed today.`, 409);
         throw err;
     }
+    return _place(userId, p, { rowId, day, keepCash: !!keepCash && side === 'sell' });
+}
+
+/**
+ * Keep an order in the app and send it in market hours (2026-12-24). Body: { symbol, side, limitPrice,
+ * keepCash, when: 'open' | 'HH:MM' (ET) }. The plan must be valid now; it is checked again on live prices
+ * when it is sent, and the share count is recomputed then so it still lands on the target.
+ */
+async function schedule(userId, { symbol, side, limitPrice, keepCash = false, when = 'open' } = {}, now = new Date()) {
+    symbol = String(symbol || '').toUpperCase();
+    const fail = (msg, status = 400) => { const e = new Error(msg); e.status = status; throw e; };
+    if (!(Number(limitPrice) > 0)) fail('Enter a limit price.');
+    const t = resolveRunAt(when, now);
+    if (t.error) fail(t.error);
+    const p = await preview(userId, { symbol, side, limitPrice: Number(limitPrice) }, now);
+    if (!p.ok) fail(p.reason || 'Order not possible right now.');
+    const uid = String(userId);
+    await query(`DELETE FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3 AND order_id IS NULL AND status IN ('canceled','skipped','expired','failed')`, [uid, symbol, t.day]);
+    let rowId;
+    try {
+        rowId = (await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, notified_status, run_at, detail)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'scheduled', 'scheduled', $8, $9) RETURNING id`,
+            [uid, symbol, t.day, side, p.qty, p.limitPrice, !!keepCash && side === 'sell', t.runAt.toISOString(),
+                JSON.stringify({ schedule: { when, runAtEt: t.runAtEt, day: t.day }, preview: { qty: p.qty, quote: p.quote, targetPct: p.targetPct, valueNow: p.valueNow } })])).rows[0].id;
+    } catch (err) {
+        if (err.code === '23505') fail(`There is already a Core order for ${symbol} on ${t.day}.`, 409);
+        throw err;
+    }
+    logger.info('[CoreManual] Order scheduled', { userId, symbol, side, qty: p.qty, limit: p.limitPrice, day: t.day, runAt: t.runAt.toISOString() });
+    const dayTxt = new Date(`${t.day}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+    return { ok: true, scheduled: true, id: rowId, symbol, side, qty: p.qty, limitPrice: p.limitPrice, day: t.day, runAt: t.runAt.toISOString(),
+        message: `Scheduled: ${side} about ${p.qty} ${symbol} at limit $${p.limitPrice.toFixed(2)}, sent ${dayTxt} at ${t.runAtEt} ET. The share count is rechecked then; you can cancel it until it is sent.` };
+}
+
+/** Send a claimed order (row status 'submitting') to the broker and record it. Shared by execute and the scheduler. */
+async function _place(userId, p, { rowId, day, keepCash, scheduled = false }) {
+    const uid = String(userId), symbol = p.symbol, side = p.side;
+    const fail = (msg, status = 400) => { const e = new Error(msg); e.status = status; throw e; };
     const broker = require('./brokerService');
     const meta = { executedBy: 'CORE', limitPrice: p.limitPrice, idempotencyKey: `core-manual:${uid}:${symbol}:${day}:${side}`,
-        reason: side === 'sell' ? 'Core sell-down to target (user confirmed)' : 'Core buy-up to target (user confirmed)',
+        reason: side === 'sell' ? `Core sell-down to target (user ${scheduled ? 'scheduled' : 'confirmed'})` : `Core buy-up to target (user ${scheduled ? 'scheduled' : 'confirmed'})`,
         safetyOptions: { enforceNotionalLimit: false } };
     let res;
     const startedAt = new Date(Date.now() - 5000).toISOString();
@@ -347,8 +456,8 @@ async function execute(userId, { symbol, side, limitPrice, expectedQty, keepCash
             o = list.find(x => x.side === side) || null;
         } catch (_) { /* fall through: unknown */ }
         if (!o) {
-            await query(`UPDATE core_manual_orders SET status = 'failed', detail = detail || $4 WHERE user_id = $1 AND symbol = $2 AND et_date = $3`,
-                [uid, symbol, day, JSON.stringify({ error: err.message })]);
+            await query(`UPDATE core_manual_orders SET status = 'failed', notified_status = 'failed', detail = detail || $2 WHERE id = $1`,
+                [rowId, JSON.stringify({ error: err.message })]);
             logger.warn('[CoreManual] Order failed', { userId, symbol, side, error: err.message });
             fail(`The order was not placed: ${err.message}`, 502);
         }
@@ -359,30 +468,86 @@ async function execute(userId, { symbol, side, limitPrice, expectedQty, keepCash
     // From here on the order EXISTS at the broker: bookkeeping problems are logged, never reported as a failed order.
     let heldCashUsd = p.heldCashUsd;
     try {
-        await query(`UPDATE core_manual_orders SET status = $4, order_id = $5, filled_qty = $6, filled_price = $7, notified_status = $4 WHERE user_id = $1 AND symbol = $2 AND et_date = $3`,
-            [uid, symbol, day, status, res.orderId || null, res.filledQty || 0, res.filledAvgPrice || null]);
+        await query(`UPDATE core_manual_orders SET status = $2, order_id = $3, filled_qty = $4, filled_price = $5, notified_status = $2, qty = $6 WHERE id = $1`,
+            [rowId, status, res.orderId || null, res.filledQty || 0, res.filledAvgPrice || null, p.qty]);
         if (side === 'sell' && keepCash) {
             // Only real fill proceeds are set aside; a resting order is topped up by syncKeepCash as it fills.
             const proceeds = (res.filledQty || 0) * (res.filledAvgPrice || 0);
             await _addHeldCash(uid, proceeds);
-            await query(`UPDATE core_manual_orders SET credited_usd = $4 WHERE user_id = $1 AND symbol = $2 AND et_date = $3`, [uid, symbol, day, proceeds]);
+            await query(`UPDATE core_manual_orders SET credited_usd = $2 WHERE id = $1`, [rowId, proceeds]);
         }
         heldCashUsd = await getHeldCash(uid);
     } catch (err) {
         logger.error('[CoreManual] Order placed but bookkeeping failed — syncKeepCash will retry', { userId, symbol, side, orderId: res.orderId, error: err.message });
     }
-    logger.info('[CoreManual] Order placed', { userId, symbol, side, qty: p.qty, limit: p.limitPrice, status, filledQty: res.filledQty, keepCash: !!keepCash });
+    logger.info('[CoreManual] Order placed', { userId, symbol, side, qty: p.qty, limit: p.limitPrice, status, filledQty: res.filledQty, keepCash: !!keepCash, scheduled });
     const filledNow = (res.filledQty || 0) > 0;
     const verb = side === 'sell' ? 'Sold' : 'Bought';
+    const lead = scheduled ? 'your scheduled order was sent. ' : '';
     const msg = filledNow
-        ? `🏛️ *Core* — ${verb} ${res.filledQty} ${symbol} @ $${Number(res.filledAvgPrice).toFixed(2)} (your limit $${p.limitPrice.toFixed(2)}).`
-        : `🏛️ *Core* — ${side} order for ${p.qty} ${symbol} at limit $${p.limitPrice.toFixed(2)} submitted; not filled yet. It expires at today's close if it doesn't fill.`;
+        ? `🏛️ *Core* — ${lead}${verb} ${res.filledQty} ${symbol} @ $${Number(res.filledAvgPrice).toFixed(2)} (your limit $${p.limitPrice.toFixed(2)}).`
+        : `🏛️ *Core* — ${lead}${side} order for ${p.qty} ${symbol} at limit $${p.limitPrice.toFixed(2)} submitted; not filled yet. It expires at today's close if it doesn't fill.`;
     require('./telegramAlertService').sendMessage(userId, msg + (side === 'sell' && keepCash ? ` Proceeds are set aside as cash as the order fills (Core won't reinvest them).` : '')).catch(() => {});
     return { ok: true, symbol, side, qty: p.qty, limitPrice: p.limitPrice, status, filledQty: res.filledQty || 0, filledAvgPrice: res.filledAvgPrice || null, heldCashUsd,
         ...(res.bookkeepingError ? { note: 'The order reached the broker; the app will finish recording it within a few minutes.' } : {}) };
 }
 
-const FINAL = new Set(['filled', 'canceled', 'expired', 'rejected', 'failed', 'done_for_day']);
+/**
+ * Scheduler tick: send scheduled Core orders whose time has come, in market hours only. Each is claimed
+ * atomically ('scheduled' → 'submitting'), re-checked on live prices (limit within 10% of the quote, never
+ * past the target, cash reserve), and its share count recomputed. If it no longer makes sense it is
+ * marked 'skipped' with the reason; if its trading day ended before it could be sent, 'expired'.
+ */
+async function runScheduledTick(now = new Date()) {
+    await ensureTables();
+    const { isMarketOpen } = require('../utils/marketCalendar');
+    const today = etDate(now);
+    const tell = (uid, msg) => require('./telegramAlertService').sendMessage(uid, msg).catch(() => {});
+    // Day over (app was down, or market closed all day): never send a stale order on a later day.
+    const stale = (await query(
+        `UPDATE core_manual_orders SET status = 'expired', notified_status = 'expired'
+         WHERE status = 'scheduled' AND (et_date < $1::date OR (et_date = $1::date AND $2::boolean))
+         RETURNING user_id, symbol, side, limit_price::float AS lim, et_date::text AS day`,
+        [today, _etMinutes(now) >= _closeMin(today)])).rows;
+    for (const r of stale) {
+        logger.warn('[CoreManual] Scheduled order expired unsent', r);
+        tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} (limit $${r.lim.toFixed(2)}) was not sent: the app could not send it during ${r.day}'s session. Nothing was traded.`);
+    }
+    if (!isMarketOpen(now)) return { sent: 0, skipped: 0, expired: stale.length };
+    const due = (await query(
+        `SELECT id, user_id, symbol, side, limit_price::float AS lim, keep_cash, et_date::text AS day
+         FROM core_manual_orders WHERE status = 'scheduled' AND et_date = $1::date AND run_at <= $2 ORDER BY run_at, id`,
+        [today, now.toISOString()])).rows;
+    let sent = 0, skipped = 0;
+    for (const r of due) {
+        const claim = await query(`UPDATE core_manual_orders SET status = 'submitting' WHERE id = $1 AND status = 'scheduled' RETURNING id`, [r.id]);
+        if (!claim.rows.length) continue; // canceled or taken by another tick
+        let p;
+        try {
+            p = await preview(r.user_id, { symbol: r.symbol, side: r.side, limitPrice: r.lim }, now, { excludeId: r.id });
+        } catch (err) {
+            p = { ok: false, reason: err.message };
+        }
+        if (!p.ok) {
+            skipped++;
+            await query(`UPDATE core_manual_orders SET status = 'skipped', notified_status = 'skipped', detail = detail || $2 WHERE id = $1`,
+                [r.id, JSON.stringify({ skipped: p.reason || 'not possible' })]);
+            logger.info('[CoreManual] Scheduled order skipped', { userId: r.user_id, symbol: r.symbol, side: r.side, reason: p.reason });
+            tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} (limit $${r.lim.toFixed(2)}) was NOT sent: ${p.reason || 'no longer possible'} Nothing was traded.`);
+            continue;
+        }
+        try {
+            await _place(r.user_id, p, { rowId: r.id, day: r.day, keepCash: !!r.keep_cash && r.side === 'sell', scheduled: true });
+            sent++;
+        } catch (err) {
+            // _place already marked the row failed (or recorded a broker order) and logged it.
+            tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} could not be sent: ${err.message}`);
+        }
+    }
+    return { sent, skipped, expired: stale.length };
+}
+
+const FINAL = new Set(['filled', 'canceled', 'expired', 'rejected', 'failed', 'done_for_day', 'skipped']);
 
 /** Refresh not-yet-final rows of this user from the broker (status, filled qty/price). Returns rows that changed. */
 async function _refreshOpen(userId) {
@@ -410,7 +575,8 @@ async function listOrders(userId) {
     try { await _refreshOpen(userId); } catch (err) { logger.debug('[CoreManual] Live refresh failed', { userId, error: err.message }); }
     const r = await query(
         `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS "limitPrice", keep_cash AS "keepCash", status,
-                filled_qty::float AS "filledQty", filled_price::float AS "filledPrice", created_at AS "createdAt", et_date::text AS "etDate"
+                filled_qty::float AS "filledQty", filled_price::float AS "filledPrice", created_at AS "createdAt", et_date::text AS "etDate",
+                run_at AS "runAt", detail->>'skipped' AS "skipReason"
          FROM core_manual_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [String(userId)]);
     return r.rows.map(x => ({ ...x, open: !FINAL.has(x.status) }));
 }
@@ -420,6 +586,15 @@ async function cancelOrder(userId, id) {
     await ensureTables();
     const r = (await query(`SELECT id, symbol, side, status, order_id FROM core_manual_orders WHERE id = $1 AND user_id = $2`, [Number(id), String(userId)])).rows[0];
     if (!r) { const e = new Error('Order not found.'); e.status = 404; throw e; }
+    if (r.status === 'scheduled') {
+        // Not sent yet: cancel in the app. The WHERE guards the race with the scheduler claiming it.
+        const c = await query(`UPDATE core_manual_orders SET status = 'canceled', notified_status = 'canceled' WHERE id = $1 AND status = 'scheduled' RETURNING id`, [r.id]);
+        if (c.rows.length) {
+            logger.info('[CoreManual] Scheduled order canceled before sending', { userId, symbol: r.symbol, side: r.side });
+            return { ok: true, orders: await listOrders(userId) };
+        }
+        const e = new Error('It is being sent to the broker right now — refresh in a few seconds and cancel it there if it is still open.'); e.status = 409; throw e;
+    }
     if (!r.order_id || FINAL.has(r.status)) { const e = new Error(`This order is already ${r.status}.`); e.status = 400; throw e; }
     const { base, headers } = await _ownBroker(userId);
     try {
@@ -470,8 +645,9 @@ async function runOrderWatchTick() {
 }
 
 module.exports = {
-    listOrders, cancelOrder, runOrderWatchTick,
-    preview, execute, releaseHeldCash, getHeldCash, syncKeepCash, ensureTables,
+    listOrders, cancelOrder, runOrderWatchTick, runScheduledTick,
+    preview, execute, schedule, releaseHeldCash, getHeldCash, syncKeepCash, ensureTables,
     // pure, for tests
     suggestedLimit, checkLimit, planSell, planBuy, fifoSale, washSaleRisk, roundPrice, MIN_ORDER_USD,
+    nextSessionDay, sessionInfo, resolveRunAt,
 };

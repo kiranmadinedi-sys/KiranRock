@@ -109,3 +109,21 @@ Build → unit tests and full suite → try on paper `user` (owner) → owner ap
   the broker order id.
 - Found and fixed: a numeric cast in the held-cash upsert.
 - Then: sync credited the real proceeds; a second order the same day was refused; Release set held cash to 0.
+
+## Scheduled orders (2026-12-24, owner request)
+
+"Place the order any time; the app sends it in market hours."
+
+- Outside market hours the dialog offers **At the open** (9:35 ET of the next session) or **a chosen ET time**
+  (9:30 to 15 minutes before that day's close, early closes included). In market hours: **Now** or **later today**.
+- The order is kept in the app (`core_manual_orders.status = 'scheduled'`, `run_at`), not sent to Alpaca early,
+  so every check runs on the prices at send time.
+- `runScheduledTick` (every 5-min scheduler tick) claims due rows atomically (`scheduled` → `submitting`), re-runs
+  the preview (limit within 10% of the live quote, never past target, cash reserve, one order per stock per day)
+  and **recomputes the share count**. Not valid any more → `skipped` + Telegram with the reason. Day over unsent
+  (app down / holiday) → `expired` + Telegram; never sent on a later day.
+- Cancel before sending is app-only (no broker call). An order that never reached the broker (canceled before
+  sending, skipped, expired, failed) does not use up the stock's one-order-per-day slot.
+- Paper test 2026-12-24 02:38 CT (`user`): schedule 10:30 → listed; duplicate and 14:00 (after the 12:45 early-close
+  cut-off) refused; cancel → re-schedule at the open allowed; tick while closed sends nothing. A paper SPY sell
+  (≈0.10 sh, limit $730.81) left for 9:35 ET Dec 24 as the end-to-end check.

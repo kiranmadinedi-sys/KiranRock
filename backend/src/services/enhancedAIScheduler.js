@@ -1735,6 +1735,9 @@ function startScheduler() {
         require('./coreHoldingsService').runDailyRebalance().catch(err =>
             console.warn('[Core] Rebalance tick failed:', err.message)
         );                                 // ~10:00 ET trading days: buy core holdings toward target (CORE_HOLDINGS_USER_IDS only)
+        require('./coreManualOrderService').runScheduledTick().catch(err =>
+            console.warn('[CoreManual] Scheduled order tick failed:', err.message)
+        );                                 // every tick: send scheduled Core orders whose time came (market hours only; re-checked first)
         require('./coreManualOrderService').runOrderWatchTick().catch(err =>
             console.warn('[CoreManual] Order watch tick failed:', err.message)
         );                                 // every tick: Telegram when a resting manual Core order fills/expires; keep-cash top-up

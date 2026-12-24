@@ -99,6 +99,13 @@ router.post('/manual/order', async (req, res) => {
         res.json(await manual.execute(req.userId, { symbol, side, limitPrice, expectedQty, keepCash: keepCash === true }));
     } catch (error) { res.status(error.status || 500).json({ error: error.message }); }
 });
+// 2026-12-24: keep the order in the app; the scheduler sends it in market hours ('open' = 9:35 ET, or 'HH:MM' ET)
+router.post('/manual/schedule', async (req, res) => {
+    try {
+        const { symbol, side, limitPrice, keepCash, when } = req.body || {};
+        res.json(await manual.schedule(req.userId, { symbol, side, limitPrice, keepCash: keepCash === true, when: when || 'open' }));
+    } catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+});
 router.get('/manual/orders', async (req, res) => {
     try { res.json({ orders: await manual.listOrders(req.userId) }); }
     catch (error) { res.status(error.status || 500).json({ error: error.message }); }

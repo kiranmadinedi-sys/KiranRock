@@ -119,6 +119,33 @@ describe('15:45 ET cleanup — every account, and no false CANCELED rows', () =>
         await brokerService.eodCancelPartialFills();
         expect(inserts.map(p => String(p[0])).some(k => k.startsWith('RHP:live'))).toBe(false);
     });
+
+    test('a hand-placed Core order is left to expire at the close (2026-12-23 ANT)', async () => {
+        const db = require('../src/config/database');
+        const base = db.query.getMockImplementation();
+        db.query.mockImplementation(async (sql, params) =>
+            (/FROM core_manual_orders/.test(sql) ? { rows: [{ order_id: 'l-core' }] } : base(sql, params)));
+        clients.kLive.getOrders.mockReset()
+            .mockResolvedValueOnce([
+                { id: 'l-core', side: 'buy', type: 'limit', symbol: 'ANT' },
+                { id: 'l-buy', side: 'buy', type: 'limit', symbol: 'RHP' },
+            ])
+            .mockResolvedValueOnce([{ id: 'l-core', status: 'new' }, { id: 'l-buy', status: 'pending_cancel' }]);
+        await brokerService.eodCancelPartialFills();
+        expect(clients.kLive.cancelOrder).toHaveBeenCalledWith('l-buy');      // swing buy still canceled
+        expect(clients.kLive.cancelOrder).not.toHaveBeenCalledWith('l-core'); // Core order kept
+    });
+
+    test('if the Core lookup fails, the sweep still runs as before', async () => {
+        const db = require('../src/config/database');
+        const base = db.query.getMockImplementation();
+        db.query.mockImplementation(async (sql, params) => {
+            if (/FROM core_manual_orders/.test(sql)) throw new Error('relation "core_manual_orders" does not exist');
+            return base(sql, params);
+        });
+        const r = await brokerService.eodCancelPartialFills();
+        expect(r.canceled).toBe(2);
+    });
 });
 
 describe('sell — wait for cancelled orders to release the shares', () => {

@@ -1433,11 +1433,31 @@ module.exports = {
                 logger.warn('[ARROW-EOD] Could not list trading accounts', { err: err.message });
             }
 
+            // Core orders the owner placed by hand (Core page "Buy up to target", own limit) are day
+            // orders that expire at the close on their own. 2026-12-23: this sweep canceled one
+            // 13 minutes early. Leave them alone. Order ids are broker UUIDs, so one lookup covers
+            // every account (including users sharing the .env paper keys).
+            let coreOrderIds = new Set();
+            try {
+                const r = await query(`SELECT order_id FROM core_manual_orders
+                                       WHERE order_id IS NOT NULL AND et_date >= (CURRENT_DATE - 7)`);
+                coreOrderIds = new Set(r.rows.map(x => String(x.order_id)));
+            } catch (err) {
+                // Table not created yet = no Core orders exist. Any other error: old behaviour.
+                logger.warn('[ARROW-EOD] Could not read Core order ids', { err: err.message });
+            }
+
             for (const userId of accounts) {
                 try {
                     const { client: alpacaClient } = await alpacaBroker.getClientForUser(userId);
                     const openOrders = await alpacaClient.getOrders({ status: 'open', limit: 500 });
                     for (const order of openOrders) {
+                        if (coreOrderIds.has(String(order.id))) {
+                            logger.info('[ARROW-EOD] Preserving Core order — expires at the close by itself', {
+                                userId, orderId: order.id, symbol: order.symbol, side: order.side
+                            });
+                            continue;
+                        }
                         // NEVER cancel protective sell-side orders (stop-loss, trailing stop, take-profit).
                         // Canceling stops leaves positions naked overnight — a gap-down can wipe months of gains.
                         // Only cancel unfilled BUY orders that will become stale after market close.

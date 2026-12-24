@@ -227,6 +227,9 @@ async function saveConfig(userId, { cashReservePct, holdings = [], releaseSymbol
     }
     _cache.delete(uid);
     logger.info('[Core] Settings saved', { userId: uid, holdings: list, removed, cashReservePct });
+    // A multi-day Core order on a stock that left Core or went to 0% stops now (2026-12-24). Never blocks the save.
+    await require('./coreManualOrderService').onCoreTargetsChanged(uid, list)
+        .catch(err => logger.warn('[Core] Could not stop multi-day orders after a target change', { userId: uid, error: err.message }));
     return { holdings: await getCoreRows(uid), settings: await getSettings(uid), released: removed };
 }
 
@@ -257,6 +260,16 @@ async function rebalanceCore(userId) {
         return [{ action: 'held_cash_unreadable' }];
     }
     const reserve = equity * cashReservePct / 100 + heldCash;
+    // 2026-12-24 (cold review of multi-day orders): cash promised to resting buy orders isn't free — Alpaca's cash
+    // doesn't drop while a limit buy waits. Fail closed like held cash: if unreadable, buy nothing this run.
+    let skip;
+    try {
+        cash = Math.max(0, cash - await manual.openBuyNotional(userId));
+        skip = await manual.coreSkipSymbols(userId);
+    } catch (err) {
+        logger.warn('[Core] Open orders / manual Core orders unreadable — skipping buys this run', { userId, error: err.message });
+        return [{ action: 'open_orders_unreadable' }];
+    }
     // Per-order cap: the platform-wide MAX_BOT_INVESTMENT_USD only. The account's
     // maxOrderNotional is a SWING-trade size limit (paper $500, kmadined $900) — applied to
     // core it made SPY (~$770/share) unbuyable forever (found 2026-10-19, first live run).
@@ -279,6 +292,8 @@ async function rebalanceCore(userId) {
 
     for (const row of rows) {
         if (!(row.targetPct > 0)) { actions.push({ symbol: row.symbol, action: 'hold_only' }); continue; }
+        // The user has their own limit order working on this stock (multi-day, or a one-day buy scheduled/resting today).
+        if (skip.has(row.symbol)) { actions.push({ symbol: row.symbol, action: 'user_limit_order' }); continue; }
         const target = equity * row.targetPct / 100;
         const current = held[row.symbol] || 0;
         const gap = target - current;

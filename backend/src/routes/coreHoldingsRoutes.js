@@ -90,7 +90,7 @@ router.put('/sweep', async (req, res) => {
  */
 const manual = require('./../services/coreManualOrderService');
 router.post('/manual/preview', async (req, res) => {
-    try { res.json(await manual.preview(req.userId, { symbol: req.body?.symbol, side: req.body?.side, limitPrice: req.body?.limitPrice })); }
+    try { res.json(await manual.preview(req.userId, { symbol: req.body?.symbol, side: req.body?.side, limitPrice: req.body?.limitPrice }, new Date(), { multiDay: req.body?.multiDay === true })); }
     catch (error) { res.status(error.status || 500).json({ error: error.message }); }
 });
 router.post('/manual/order', async (req, res) => {
@@ -102,16 +102,24 @@ router.post('/manual/order', async (req, res) => {
 // 2026-12-24: keep the order in the app; the scheduler sends it in market hours ('open' = 9:35 ET, or 'HH:MM' ET)
 router.post('/manual/schedule', async (req, res) => {
     try {
-        const { symbol, side, limitPrice, keepCash, when } = req.body || {};
+        const { symbol, side, limitPrice, keepCash, when, duration, until } = req.body || {};
+        // duration '1w' | '1m' | 'date' (+ until) = multi-day order, re-sent each trading day (2026-12-24)
+        if (duration && duration !== 'day') {
+            return res.json(await manual.createStanding(req.userId, { symbol, side, limitPrice, keepCash: keepCash === true, when: when || 'open', duration, until }));
+        }
         res.json(await manual.schedule(req.userId, { symbol, side, limitPrice, keepCash: keepCash === true, when: when || 'open' }));
     } catch (error) { res.status(error.status || 500).json({ error: error.message }); }
 });
 router.get('/manual/orders', async (req, res) => {
-    try { res.json({ orders: await manual.listOrders(req.userId) }); }
+    try { res.json({ orders: await manual.listOrders(req.userId), standing: await manual.listStanding(req.userId) }); }
     catch (error) { res.status(error.status || 500).json({ error: error.message }); }
 });
 router.post('/manual/orders/:id/cancel', async (req, res) => {
     try { res.json(await manual.cancelOrder(req.userId, req.params.id)); }
+    catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+});
+router.post('/manual/standing/:id/cancel', async (req, res) => {
+    try { res.json(await manual.cancelStanding(req.userId, req.params.id)); }
     catch (error) { res.status(error.status || 500).json({ error: error.message }); }
 });
 router.post('/manual/release-cash', async (req, res) => {

@@ -350,7 +350,10 @@ const alpacaBroker = (() => {
             side:          'buy',
             type:          'limit',
             limit_price:   limitPrice,
-            time_in_force: 'day'
+            time_in_force: 'day',
+            // meta.clientOrderId (2026-12-24): Core manual orders tag themselves so the app can find them at the
+            // broker after a crash mid-send, and the EOD sweep can recognise them.
+            ...(meta.clientOrderId ? { client_order_id: String(meta.clientOrderId) } : {})
         });
 
         // Wait for fill (poll up to 15 seconds)
@@ -958,7 +961,8 @@ const alpacaBroker = (() => {
             side:          'sell',
             type:          sellPrice > 0 ? 'limit' : 'market',
             ...(sellPrice > 0 ? { limit_price: sellPrice } : {}),
-            time_in_force: 'day'
+            time_in_force: 'day',
+            ...(meta.clientOrderId ? { client_order_id: String(meta.clientOrderId) } : {})
         };
         try {
             try {
@@ -1452,7 +1456,7 @@ module.exports = {
                     const { client: alpacaClient } = await alpacaBroker.getClientForUser(userId);
                     const openOrders = await alpacaClient.getOrders({ status: 'open', limit: 500 });
                     for (const order of openOrders) {
-                        if (coreOrderIds.has(String(order.id))) {
+                        if (coreOrderIds.has(String(order.id)) || String(order.client_order_id || '').startsWith('core-manual-')) {
                             logger.info('[ARROW-EOD] Preserving Core order — expires at the close by itself', {
                                 userId, orderId: order.id, symbol: order.symbol, side: order.side
                             });

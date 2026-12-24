@@ -15,7 +15,7 @@ describe('scheduled Core orders — timing rules', () => {
 
     test('session info knows the early close', () => {
         const s = m.sessionInfo(new Date('2026-12-24T08:30:00Z'));
-        expect(s).toMatchObject({ day: '2026-12-24', closeEt: '1:00 PM', earlyClose: true, atOpenEt: '9:35 AM', latestEt: '12:45 PM' });
+        expect(s).toMatchObject({ day: '2026-12-24', closeEt: '1:00 PM', earlyClose: true, atOpenEt: '9:35 AM', latestEt: '12:40 PM' });
         expect(m.sessionInfo(new Date('2026-12-28T08:30:00Z'))).toMatchObject({ closeEt: '4:00 PM', earlyClose: false });
     });
 
@@ -25,11 +25,11 @@ describe('scheduled Core orders — timing rules', () => {
         expect(t.runAt.toISOString()).toBe('2026-12-24T14:35:00.000Z'); // 9:35 EST
     });
 
-    test('a chosen time must be inside the session and 15 min before its close', () => {
+    test('a chosen time must be inside the session and 20 min before its close', () => {
         const night = new Date('2026-12-24T08:30:00Z');
         expect(m.resolveRunAt('10:30', night).runAt.toISOString()).toBe('2026-12-24T15:30:00.000Z');
-        expect(m.resolveRunAt('09:00', night).error).toMatch(/between 9:30 AM and 12:45 PM ET \(early close/);
-        expect(m.resolveRunAt('12:50', night).error).toMatch(/12:45 PM/);
+        expect(m.resolveRunAt('09:00', night).error).toMatch(/between 9:30 AM and 12:40 PM ET \(early close/);
+        expect(m.resolveRunAt('12:50', night).error).toMatch(/12:40 PM/);
         expect(m.resolveRunAt('25:00', night).error).toMatch(/Pick a time/);
     });
 
@@ -69,6 +69,7 @@ describe('scheduled Core orders — the send tick', () => {
         query = require('../src/config/database').query;
         tg = require('../src/services/telegramAlertService');
         broker = require('../src/services/brokerService');
+        require('axios').get.mockResolvedValue({ data: [] }); // no open orders at the broker
         // Tiny in-memory core_manual_orders.
         query.mockImplementation(async (sql, params = []) => {
             if (/SET status = 'expired'/.test(sql)) {
@@ -79,7 +80,7 @@ describe('scheduled Core orders — the send tick', () => {
             }
             if (/WHERE status = 'scheduled' AND et_date = \$1::date AND run_at <= \$2/.test(sql))
                 return { rows: rows.filter(r => r.status === 'scheduled' && r.day === params[0] && r.runAt <= params[1]).map(r => ({ ...r, keep_cash: false })) };
-            if (/SET status = 'submitting' WHERE id = \$1 AND status = 'scheduled'/.test(sql)) {
+            if (/SET status = 'submitting', claimed_at = NOW\(\)/.test(sql)) {
                 const r = rows.find(x => x.id === params[0] && x.status === 'scheduled');
                 if (!r) return { rows: [] };
                 r.status = 'submitting'; return { rows: [{ id: r.id }] };

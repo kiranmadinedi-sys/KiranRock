@@ -28,30 +28,35 @@ function suggestedLimit(side, quote) {
 }
 
 /** null when OK, else the reason the limit price is refused. */
-function checkLimit(limitPrice, quote) {
+function checkLimit(limitPrice, quote, side = null, { passiveMax = null } = {}) {
     if (!(limitPrice > 0)) return 'Enter a limit price above $0.';
     if (!(quote > 0)) return 'No live price for this stock right now — try again in a minute.';
     const dev = Math.abs(limitPrice / quote - 1);
-    if (dev > MAX_LIMIT_DEVIATION) return `Limit $${limitPrice.toFixed(2)} is ${(dev * 100).toFixed(1)}% away from the live price $${quote.toFixed(2)} — keep it within ${MAX_LIMIT_DEVIATION * 100}%.`;
+    // Multi-day orders (2026-12-24): a limit on the patient side (buy below / sell above the price) only waits —
+    // "buy ANT if it dips to $135" is the point of a month-long order. The paying-up side keeps the 10% typo guard.
+    const passive = passiveMax != null && ((side === 'buy' && limitPrice < quote) || (side === 'sell' && limitPrice > quote));
+    const max = passive ? passiveMax : MAX_LIMIT_DEVIATION;
+    if (dev > max) return `Limit $${limitPrice.toFixed(2)} is ${(dev * 100).toFixed(1)}% away from the live price $${quote.toFixed(2)} — keep it within ${Math.round(max * 100)}%${passive ? '' : ' on this side of the price'}.`;
     return null;
 }
+const PASSIVE_MAX_MULTIDAY = 0.5;
 
 /**
  * How much to sell so the holding comes down to its target — never below it.
  * value = the core part's market value now; qty = shares held (core part).
  */
 function planSell({ equity, targetPct, value, qty, limitPrice }) {
-    if (!(targetPct > 0)) return { ok: false, reason: 'Target is 0% (hold-only). Set a target above 0% to sell down to it; selling a whole holding is done in Alpaca.' };
-    if (!(equity > 0) || !(limitPrice > 0)) return { ok: false, reason: 'Account value or price unavailable.' };
+    if (!(targetPct > 0)) return { ok: false, code: 'HOLD_ONLY', reason: 'Target is 0% (hold-only). Set a target above 0% to sell down to it; selling a whole holding is done in Alpaca.' };
+    if (!(equity > 0) || !(limitPrice > 0)) return { ok: false, code: 'NO_DATA', reason: 'Account value or price unavailable.' };
     const targetUsd = equity * targetPct / 100;
     const excessUsd = value - targetUsd;
-    if (excessUsd < MIN_ORDER_USD) return { ok: false, reason: `Only $${Math.max(0, excessUsd).toFixed(2)} above target — below the $${MIN_ORDER_USD} minimum.`, targetUsd, excessUsd };
+    if (excessUsd < MIN_ORDER_USD) return { ok: false, code: 'AT_TARGET', reason: `Only $${Math.max(0, excessUsd).toFixed(2)} above target — below the $${MIN_ORDER_USD} minimum.`, targetUsd, excessUsd };
     // Size at the higher of the limit and the value per share, so a fill at a better price still can't
     // take the holding below target.
     const perShare = qty > 0 ? Math.max(limitPrice, value / qty) : limitPrice;
     let sellQty = round4(excessUsd / perShare);
     sellQty = Math.min(sellQty, round4(qty));
-    if (!(sellQty > 0) || sellQty * limitPrice < MIN_ORDER_USD) return { ok: false, reason: `Order would be under the $${MIN_ORDER_USD} minimum.`, targetUsd, excessUsd };
+    if (!(sellQty > 0) || sellQty * limitPrice < MIN_ORDER_USD) return { ok: false, code: 'AT_TARGET', reason: `Order would be under the $${MIN_ORDER_USD} minimum.`, targetUsd, excessUsd };
     return { ok: true, qty: sellQty, estProceeds: +(sellQty * limitPrice).toFixed(2), targetUsd: +targetUsd.toFixed(2), excessUsd: +excessUsd.toFixed(2) };
 }
 
@@ -60,17 +65,17 @@ function planSell({ equity, targetPct, value, qty, limitPrice }) {
  * (plus any cash set aside from sales), and the platform's per-order cap.
  */
 function planBuy({ equity, targetPct, value, cash, reservePct, heldCashUsd = 0, limitPrice, maxOrderUsd = Infinity }) {
-    if (!(targetPct > 0)) return { ok: false, reason: 'Target is 0% (hold-only) — raise the target to buy.' };
-    if (!(equity > 0) || !(limitPrice > 0)) return { ok: false, reason: 'Account value or price unavailable.' };
+    if (!(targetPct > 0)) return { ok: false, code: 'HOLD_ONLY', reason: 'Target is 0% (hold-only) — raise the target to buy.' };
+    if (!(equity > 0) || !(limitPrice > 0)) return { ok: false, code: 'NO_DATA', reason: 'Account value or price unavailable.' };
     const targetUsd = equity * targetPct / 100;
     const gapUsd = targetUsd - value;
-    if (gapUsd < MIN_ORDER_USD) return { ok: false, reason: `Only $${Math.max(0, gapUsd).toFixed(2)} below target — below the $${MIN_ORDER_USD} minimum.`, targetUsd, gapUsd };
+    if (gapUsd < MIN_ORDER_USD) return { ok: false, code: 'AT_TARGET', reason: `Only $${Math.max(0, gapUsd).toFixed(2)} below target — below the $${MIN_ORDER_USD} minimum.`, targetUsd, gapUsd };
     const reserveUsd = equity * reservePct / 100 + Math.max(0, heldCashUsd);
     const freeUsd = Math.max(0, (cash || 0) - reserveUsd);
     const spend = Math.min(gapUsd, freeUsd, maxOrderUsd);
     const qty = round4(spend / limitPrice);
     if (!(qty > 0) || qty * limitPrice < MIN_ORDER_USD) {
-        return { ok: false, reason: `Not enough free cash: $${(cash || 0).toFixed(2)} cash, $${reserveUsd.toFixed(2)} kept as reserve${heldCashUsd > 0 ? ' (incl. cash set aside from sales)' : ''}.`, targetUsd, gapUsd, freeUsd };
+        return { ok: false, code: 'NO_CASH', reason: `Not enough free cash: $${(cash || 0).toFixed(2)} cash, $${reserveUsd.toFixed(2)} kept as reserve${heldCashUsd > 0 ? ' (incl. cash set aside from sales)' : ''}.`, targetUsd, gapUsd, freeUsd };
     }
     return { ok: true, qty, estCost: +(qty * limitPrice).toFixed(2), targetUsd: +targetUsd.toFixed(2), gapUsd: +gapUsd.toFixed(2), freeUsd: +freeUsd.toFixed(2), limitedByCash: freeUsd < gapUsd };
 }
@@ -112,7 +117,7 @@ function fifoSale(events, sellQty, sellPrice, now = new Date()) {
 // 'scheduled') and sent by the scheduler tick at its time, after re-running every check on live prices.
 const OPEN_MIN = 9 * 60 + 30;
 const OPEN_DELAY_MIN = 5;        // "at the open" = 9:35 ET: skip the jumpiest first minutes
-const LAST_SEND_BEFORE_CLOSE_MIN = 15; // a chosen time must leave the order some time to fill
+const LAST_SEND_BEFORE_CLOSE_MIN = 20; // leave time to fill, and stay clear of the 15:44 ET EOD sweep
 
 const _isTradingDay = dayStr => {
     const { NYSE_HOLIDAYS } = require('../utils/marketCalendar');
@@ -205,6 +210,28 @@ async function ensureTables() {
         )`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS notified_status TEXT`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS run_at TIMESTAMPTZ`); // scheduled orders: when to send
+    // Multi-day orders (2026-12-24): the app re-sends a day order each trading day (fractional = day orders only at Alpaca).
+    await query(`
+        CREATE TABLE IF NOT EXISTS core_standing_orders (
+            id          SERIAL PRIMARY KEY,
+            user_id     TEXT        NOT NULL,
+            symbol      TEXT        NOT NULL,
+            side        TEXT        NOT NULL,
+            limit_price NUMERIC     NOT NULL,
+            keep_cash   BOOLEAN     NOT NULL DEFAULT false,
+            when_mode   TEXT        NOT NULL DEFAULT 'open',
+            start_day   DATE        NOT NULL,
+            end_day     DATE        NOT NULL,
+            status      TEXT        NOT NULL DEFAULT 'active',
+            end_reason  TEXT,
+            skip_streak INT         NOT NULL DEFAULT 0,
+            sent_days   INT         NOT NULL DEFAULT 0,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            ended_at    TIMESTAMPTZ
+        )`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS core_standing_one_active ON core_standing_orders (user_id, symbol) WHERE status = 'active'`);
+    await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS parent_id INT`);
+    await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ`); // when 'submitting' began (crash recovery)
     // Rows from before the watcher existed: their placing message already went out — start from their current state.
     await query(`UPDATE core_manual_orders SET notified_status = status WHERE notified_status IS NULL AND status <> 'submitting'`);
     _ready = true;
@@ -235,7 +262,7 @@ async function _ownBroker(userId) {
         const r = await query(`SELECT username FROM users WHERE id::text = $1`, [String(userId)]);
         allowed = r.rows[0]?.username === (process.env.CORE_MANUAL_SHARED_PAPER_USER || 'user');
     }
-    if (!allowed) { const e = new Error('Connect your own Alpaca account first — manual Core orders only run on your own account.'); e.status = 400; throw e; }
+    if (!allowed) { const e = new Error('Connect your own Alpaca account first — manual Core orders only run on your own account.'); e.status = 400; e.code = 'NO_OWN_KEYS'; throw e; }
     return { base: cr.isPaper === false ? 'https://api.alpaca.markets' : 'https://paper-api.alpaca.markets',
         headers: { 'APCA-API-KEY-ID': cr.keyId, 'APCA-API-SECRET-KEY': cr.secretKey } };
 }
@@ -293,6 +320,24 @@ async function _symbolEvents(userId, symbol) {
     return out;
 }
 
+/**
+ * Cash already promised to resting BUY orders in this account (any strategy). Alpaca's cash does not drop while a
+ * limit buy waits, so without this two waiting buys and Core's daily run could all spend the same dollars
+ * (cold review 2026-12-24). Throws if the broker can't be read — callers fail closed.
+ */
+async function openBuyNotional(userId) {
+    const { base, headers } = await _ownBroker(userId);
+    const list = (await axios.get(`${base}/v2/orders`, { headers, timeout: 15000, params: { status: 'open', limit: 500 } })).data || [];
+    let usd = 0;
+    for (const o of list) {
+        if (o.side !== 'buy') continue;
+        const left = Math.max(0, (parseFloat(o.qty) || 0) - (parseFloat(o.filled_qty) || 0));
+        const px = parseFloat(o.limit_price) || parseFloat(o.stop_price) || 0;
+        usd += o.notional && !o.qty ? Math.max(0, parseFloat(o.notional) - (parseFloat(o.filled_qty) || 0) * (parseFloat(o.filled_avg_price) || 0)) : left * px;
+    }
+    return +usd.toFixed(2);
+}
+
 /** Live numbers for one Core symbol of this user's own account. */
 async function _context(userId, symbol) {
     await _ownBroker(userId); // never the shared fallback account
@@ -300,9 +345,9 @@ async function _context(userId, symbol) {
     const broker = require('./brokerService');
     const rows = await core.getCoreRows(userId);
     const row = rows.find(r => r.symbol === symbol);
-    if (!row) { const e = new Error(`${symbol} is not in your Core list.`); e.status = 400; throw e; }
-    const [acct, positions, settings, heldCashUsd] = await Promise.all([
-        broker.getAccountInfo(userId), broker.getPositions(userId), core.getSettings(userId), getHeldCash(userId)]);
+    if (!row) { const e = new Error(`${symbol} is not in your Core list.`); e.status = 400; e.code = 'NOT_IN_CORE'; throw e; }
+    const [acct, positions, settings, heldCashUsd, openBuyUsd] = await Promise.all([
+        broker.getAccountInfo(userId), broker.getPositions(userId), core.getSettings(userId), getHeldCash(userId), openBuyNotional(userId)]);
     const pos = positions.find(p => String(p.symbol).toUpperCase() === symbol);
     let qty = pos ? parseFloat(pos.qty) || 0 : 0;
     let value = pos ? parseFloat(pos.marketValue) || 0 : 0;
@@ -313,7 +358,7 @@ async function _context(userId, symbol) {
         const px = value / qty; qty = Math.max(0, qty - sweepQty); value = qty * px;
     }
     const quote = await require('./dataProvider').getQuote(symbol).catch(() => null);
-    return { row, equity: acct.portfolioValue, cash: acct.cashBalance, qty, value, settings, heldCashUsd,
+    return { row, equity: acct.portfolioValue, cash: acct.cashBalance, openBuyUsd, qty, value, settings, heldCashUsd,
         quote: quote?.price || (qty > 0 ? value / qty : 0) };
 }
 
@@ -330,7 +375,7 @@ async function _reinvestList(userId, equity) {
 }
 
 /** What a sell-down / buy-up would do right now. Places nothing. */
-async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date(), { excludeId = null } = {}) {
+async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date(), { excludeId = null, multiDay = false, parentId = null, quick = false } = {}) {
     await ensureTables();
     symbol = String(symbol || '').toUpperCase();
     if (!['sell', 'buy'].includes(side)) { const e = new Error('side must be sell or buy'); e.status = 400; throw e; }
@@ -341,17 +386,26 @@ async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date
     const base = { symbol, side, quote: ctx.quote, limitPrice: limit, suggestedLimit: suggestedLimit(side, ctx.quote),
         marketOpen: isMarketOpen(now), session, equity: ctx.equity, targetPct: ctx.row.targetPct, valueNow: +ctx.value.toFixed(2),
         qtyHeld: ctx.qty, currentPct: ctx.equity ? +(ctx.value / ctx.equity * 100).toFixed(2) : null, heldCashUsd: ctx.heldCashUsd };
-    const limitErr = checkLimit(limit, ctx.quote);
-    if (limitErr) return { ...base, ok: false, reason: limitErr };
+    // A multi-day order's daily send (parentId) was checked when it was created; the price moving through the limit
+    // only means a better fill (cold review), so each day only needs a live price.
+    const limitErr = parentId ? (ctx.quote > 0 ? null : 'No live price for this stock right now.')
+        : checkLimit(limit, ctx.quote, side, multiDay ? { passiveMax: PASSIVE_MAX_MULTIDAY } : {});
+    if (limitErr) return { ...base, ok: false, code: ctx.quote > 0 ? 'LIMIT_FAR' : 'NO_DATA', reason: limitErr };
+    // An active multi-day order owns this stock until it ends (its own daily child passes parentId).
+    const standing = await query(`SELECT id, side, end_day::text AS "endDay" FROM core_standing_orders WHERE user_id = $1 AND symbol = $2 AND status = 'active'`, [String(userId), symbol]);
+    if (standing.rows.length && standing.rows[0].id !== parentId) {
+        return { ...base, ok: false, code: 'STANDING_ACTIVE', reason: `You have an active multi-day ${standing.rows[0].side} order for ${symbol} (until ${standing.rows[0].endDay}). Cancel it in Core orders first.` };
+    }
     // One order per stock per trading day — the day the order runs in (tonight's order counts for the next session).
     const done = await query(`SELECT side, status FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3 AND ($4::int IS NULL OR id <> $4::int)
                                  AND NOT (order_id IS NULL AND status IN ('canceled','skipped','expired','failed'))`,
         [String(userId), symbol, session.day, excludeId]);
-    if (done.rows.length) return { ...base, ok: false, reason: `There is already a Core ${done.rows[0].side} for ${symbol} on ${session.day} (${done.rows[0].status}). One manual order per stock per day.` };
+    if (done.rows.length) return { ...base, ok: false, code: 'DAY_TAKEN', reason: `There is already a Core ${done.rows[0].side} for ${symbol} on ${session.day} (${done.rows[0].status}). One manual order per stock per day.` };
 
     if (side === 'sell') {
         const plan = planSell({ equity: ctx.equity, targetPct: ctx.row.targetPct, value: ctx.value, qty: ctx.qty, limitPrice: limit });
         if (!plan.ok) return { ...base, ...plan };
+        if (quick) return { ...base, ...plan };
         let tax = null, washSale = false;
         try {
             const events = await _symbolEvents(userId, symbol);
@@ -364,7 +418,7 @@ async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date
             fillNote: limit > ctx.quote ? 'Your limit is above the current price — it may not fill today. Unfilled shares expire at the close.' : null };
     }
     const maxOrderUsd = parseFloat(process.env.MAX_BOT_INVESTMENT_USD || '5000') * 0.98;
-    const plan = planBuy({ equity: ctx.equity, targetPct: ctx.row.targetPct, value: ctx.value, cash: ctx.cash,
+    const plan = planBuy({ equity: ctx.equity, targetPct: ctx.row.targetPct, value: ctx.value, cash: Math.max(0, (ctx.cash || 0) - (ctx.openBuyUsd || 0)),
         reservePct: ctx.settings.cashReservePct, heldCashUsd: ctx.heldCashUsd, limitPrice: limit, maxOrderUsd });
     if (!plan.ok) return { ...base, ...plan };
     return { ...base, ...plan,
@@ -392,8 +446,8 @@ async function execute(userId, { symbol, side, limitPrice, expectedQty, keepCash
     await query(`DELETE FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3 AND order_id IS NULL AND status IN ('canceled','skipped','expired','failed')`, [uid, symbol, day]);
     let rowId;
     try {
-        rowId = (await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, detail)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'submitting', $8) RETURNING id`,
+        rowId = (await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, detail, claimed_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'submitting', $8, NOW()) RETURNING id`,
             [uid, symbol, day, side, p.qty, p.limitPrice, !!keepCash && side === 'sell', JSON.stringify({ preview: { qty: p.qty, quote: p.quote, targetPct: p.targetPct, valueNow: p.valueNow } })])).rows[0].id;
     } catch (err) {
         if (err.code === '23505') fail(`A Core order for ${symbol} was already placed today.`, 409);
@@ -434,12 +488,13 @@ async function schedule(userId, { symbol, side, limitPrice, keepCash = false, wh
 }
 
 /** Send a claimed order (row status 'submitting') to the broker and record it. Shared by execute and the scheduler. */
-async function _place(userId, p, { rowId, day, keepCash, scheduled = false }) {
+async function _place(userId, p, { rowId, day, keepCash, scheduled = false, standing = null }) {
     const uid = String(userId), symbol = p.symbol, side = p.side;
     const fail = (msg, status = 400) => { const e = new Error(msg); e.status = status; throw e; };
     const broker = require('./brokerService');
     const meta = { executedBy: 'CORE', limitPrice: p.limitPrice, idempotencyKey: `core-manual:${uid}:${symbol}:${day}:${side}`,
         reason: side === 'sell' ? `Core sell-down to target (user ${scheduled ? 'scheduled' : 'confirmed'})` : `Core buy-up to target (user ${scheduled ? 'scheduled' : 'confirmed'})`,
+        clientOrderId: `core-manual-${rowId}`, // find it at the broker after a crash; the EOD sweep spares it
         safetyOptions: { enforceNotionalLimit: false } };
     let res;
     const startedAt = new Date(Date.now() - 5000).toISOString();
@@ -483,68 +538,374 @@ async function _place(userId, p, { rowId, day, keepCash, scheduled = false }) {
     logger.info('[CoreManual] Order placed', { userId, symbol, side, qty: p.qty, limit: p.limitPrice, status, filledQty: res.filledQty, keepCash: !!keepCash, scheduled });
     const filledNow = (res.filledQty || 0) > 0;
     const verb = side === 'sell' ? 'Sold' : 'Bought';
-    const lead = scheduled ? 'your scheduled order was sent. ' : '';
+    const lead = standing ? `multi-day ${side} (until ${standing.endDay}): today's order was sent. ` : scheduled ? 'your scheduled order was sent. ' : '';
     const msg = filledNow
         ? `🏛️ *Core* — ${lead}${verb} ${res.filledQty} ${symbol} @ $${Number(res.filledAvgPrice).toFixed(2)} (your limit $${p.limitPrice.toFixed(2)}).`
         : `🏛️ *Core* — ${lead}${side} order for ${p.qty} ${symbol} at limit $${p.limitPrice.toFixed(2)} submitted; not filled yet. It expires at today's close if it doesn't fill.`;
-    require('./telegramAlertService').sendMessage(userId, msg + (side === 'sell' && keepCash ? ` Proceeds are set aside as cash as the order fills (Core won't reinvest them).` : '')).catch(() => {});
-    return { ok: true, symbol, side, qty: p.qty, limitPrice: p.limitPrice, status, filledQty: res.filledQty || 0, filledAvgPrice: res.filledAvgPrice || null, heldCashUsd,
+    // Multi-day orders: a message on the first day and on fills (watch tick), not for every quiet day.
+    if (!standing || standing.first || filledNow) require('./telegramAlertService').sendMessage(userId, msg + (side === 'sell' && keepCash ? ` Proceeds are set aside as cash as the order fills (Core won't reinvest them).` : '')).catch(() => {});
+    return { ok: true, orderId: res.orderId || null, symbol, side, qty: p.qty, limitPrice: p.limitPrice, status, filledQty: res.filledQty || 0, filledAvgPrice: res.filledAvgPrice || null, heldCashUsd,
         ...(res.bookkeepingError ? { note: 'The order reached the broker; the app will finish recording it within a few minutes.' } : {}) };
 }
 
 /**
  * Scheduler tick: send scheduled Core orders whose time has come, in market hours only. Each is claimed
- * atomically ('scheduled' → 'submitting'), re-checked on live prices (limit within 10% of the quote, never
- * past the target, cash reserve), and its share count recomputed. If it no longer makes sense it is
- * marked 'skipped' with the reason; if its trading day ended before it could be sent, 'expired'.
+ * atomically ('scheduled' → 'submitting'), re-checked on live prices (limit vs quote, never past the target,
+ * cash reserve), and its share count recomputed. If it no longer makes sense it is marked 'skipped' with the
+ * reason; if its trading day ended before it could be sent, 'expired'. Rows with a parent_id are one day of a
+ * multi-day order: their outcome is reported to the parent (_parentOutcome) instead of a message per day.
  */
 async function runScheduledTick(now = new Date()) {
     await ensureTables();
     const { isMarketOpen } = require('../utils/marketCalendar');
     const today = etDate(now);
-    const tell = (uid, msg) => require('./telegramAlertService').sendMessage(uid, msg).catch(() => {});
     // Day over (app was down, or market closed all day): never send a stale order on a later day.
     const stale = (await query(
         `UPDATE core_manual_orders SET status = 'expired', notified_status = 'expired'
          WHERE status = 'scheduled' AND (et_date < $1::date OR (et_date = $1::date AND $2::boolean))
-         RETURNING user_id, symbol, side, limit_price::float AS lim, et_date::text AS day`,
+         RETURNING user_id, symbol, side, limit_price::float AS lim, et_date::text AS day, parent_id`,
         [today, _etMinutes(now) >= _closeMin(today)])).rows;
     for (const r of stale) {
         logger.warn('[CoreManual] Scheduled order expired unsent', r);
-        tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} (limit $${r.lim.toFixed(2)}) was not sent: the app could not send it during ${r.day}'s session. Nothing was traded.`);
+        if (!r.parent_id) _tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} (limit $${r.lim.toFixed(2)}) was not sent: the app could not send it during ${r.day}'s session. Nothing was traded.`);
     }
+    await _recoverSubmitting(now).catch(err => logger.warn('[CoreManual] Submitting-row recovery failed', { error: err.message }));
     if (!isMarketOpen(now)) return { sent: 0, skipped: 0, expired: stale.length };
+    if (_etMinutes(now) > _closeMin(today) - LAST_SEND_BEFORE_CLOSE_MIN) {
+        // Too close to the close (e.g. the app was down until 3:58 PM): don't send a day order that can't work.
+        const late = (await query(`UPDATE core_manual_orders SET status = 'expired', notified_status = 'expired'
+            WHERE status = 'scheduled' AND et_date = $1::date RETURNING user_id, symbol, side, limit_price::float AS lim, parent_id`, [today])).rows;
+        for (const r of late) if (!r.parent_id) _tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} (limit $${r.lim.toFixed(2)}) was not sent: it was too close to the close. Nothing was traded.`);
+        return { sent: 0, skipped: 0, expired: stale.length + late.length };
+    }
     const due = (await query(
-        `SELECT id, user_id, symbol, side, limit_price::float AS lim, keep_cash, et_date::text AS day
+        `SELECT id, user_id, symbol, side, limit_price::float AS lim, keep_cash, et_date::text AS day, parent_id
          FROM core_manual_orders WHERE status = 'scheduled' AND et_date = $1::date AND run_at <= $2 ORDER BY run_at, id`,
         [today, now.toISOString()])).rows;
     let sent = 0, skipped = 0;
     for (const r of due) {
-        const claim = await query(`UPDATE core_manual_orders SET status = 'submitting' WHERE id = $1 AND status = 'scheduled' RETURNING id`, [r.id]);
-        if (!claim.rows.length) continue; // canceled or taken by another tick
-        let p;
-        try {
-            p = await preview(r.user_id, { symbol: r.symbol, side: r.side, limitPrice: r.lim }, now, { excludeId: r.id });
-        } catch (err) {
-            p = { ok: false, reason: err.message };
-        }
-        if (!p.ok) {
-            skipped++;
-            await query(`UPDATE core_manual_orders SET status = 'skipped', notified_status = 'skipped', detail = detail || $2 WHERE id = $1`,
-                [r.id, JSON.stringify({ skipped: p.reason || 'not possible' })]);
-            logger.info('[CoreManual] Scheduled order skipped', { userId: r.user_id, symbol: r.symbol, side: r.side, reason: p.reason });
-            tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} (limit $${r.lim.toFixed(2)}) was NOT sent: ${p.reason || 'no longer possible'} Nothing was traded.`);
-            continue;
-        }
-        try {
-            await _place(r.user_id, p, { rowId: r.id, day: r.day, keepCash: !!r.keep_cash && r.side === 'sell', scheduled: true });
-            sent++;
-        } catch (err) {
-            // _place already marked the row failed (or recorded a broker order) and logged it.
-            tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} could not be sent: ${err.message}`);
-        }
+        const out = await _sendRow(r, now);
+        if (out === 'sent') sent++; else if (out === 'skipped') skipped++;
     }
     return { sent, skipped, expired: stale.length };
+}
+
+const _tell = (uid, msg) => require('./telegramAlertService').sendMessage(uid, msg).catch(() => {});
+
+/**
+ * A row stuck in 'submitting' (the app stopped mid-send) — find its order at the broker by its tag
+ * (client_order_id core-manual-<id>). Found: record it so it is tracked (and the watch reports it). Not found: failed.
+ */
+async function _recoverSubmitting(now = new Date()) {
+    const stuck = (await query(`SELECT id, user_id, symbol, side, parent_id FROM core_manual_orders
+        WHERE status = 'submitting' AND COALESCE(claimed_at, created_at) < $1`, [new Date(now.getTime() - 3 * 60000).toISOString()])).rows;
+    for (const r of stuck) {
+        try {
+            const { base, headers } = await _ownBroker(r.user_id);
+            let o = null;
+            try {
+                o = (await axios.get(`${base}/v2/orders:by_client_order_id`, { headers, timeout: 15000, params: { client_order_id: `core-manual-${r.id}` } })).data;
+            } catch (err) { if (err.response?.status !== 404) throw err; }
+            if (o && o.id) {
+                await query(`UPDATE core_manual_orders SET status = $2, order_id = $3, filled_qty = $4, filled_price = $5, notified_status = 'recovered' WHERE id = $1`,
+                    [r.id, o.status, o.id, parseFloat(o.filled_qty) || 0, parseFloat(o.filled_avg_price) || null]);
+                logger.warn('[CoreManual] Recovered an order sent before a restart', { userId: r.user_id, symbol: r.symbol, orderId: o.id, status: o.status });
+            } else {
+                await query(`UPDATE core_manual_orders SET status = 'failed', notified_status = 'failed' WHERE id = $1 AND status = 'submitting'`, [r.id]);
+                logger.warn('[CoreManual] A send was interrupted and never reached the broker', { userId: r.user_id, symbol: r.symbol });
+                if (!r.parent_id) _tell(r.user_id, `🏛️ *Core* — your ${r.side} order for ${r.symbol} did not reach the broker (the app restarted while sending). Nothing was traded.`);
+            }
+        } catch (err) { logger.warn('[CoreManual] Could not settle a stuck order yet', { id: r.id, error: err.message }); }
+    }
+}
+
+/** Claim, re-check and send one scheduled row. Returns 'sent' | 'skipped' | 'failed' | 'gone'. */
+async function _sendRow(r, now) {
+    // Claim only while a multi-day parent is still active, so a Cancel can't lose the race to this tick (cold review #2).
+    const claim = await query(`UPDATE core_manual_orders m SET status = 'submitting', claimed_at = NOW()
+        WHERE m.id = $1 AND m.status = 'scheduled'
+          AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM core_standing_orders s WHERE s.id = m.parent_id AND s.status = 'active'))
+        RETURNING id`, [r.id]);
+    if (!claim.rows.length) {
+        if (r.parent_id) await query(`UPDATE core_manual_orders SET status = 'canceled', notified_status = 'canceled' WHERE id = $1 AND status = 'scheduled'`, [r.id]);
+        return 'gone'; // canceled, parent ended, or taken by another tick
+    }
+    let parent = null;
+    if (r.parent_id) {
+        parent = (await query(`SELECT id, status, end_day::text AS "endDay", sent_days, skip_streak FROM core_standing_orders WHERE id = $1`, [r.parent_id])).rows[0] || null;
+        if (!parent || parent.status !== 'active') { // ended or canceled after today's row was made
+            await query(`UPDATE core_manual_orders SET status = 'canceled', notified_status = 'canceled' WHERE id = $1`, [r.id]);
+            return 'gone';
+        }
+    }
+    let p;
+    try {
+        p = await preview(r.user_id, { symbol: r.symbol, side: r.side, limitPrice: r.lim }, now,
+            { excludeId: r.id, multiDay: !!parent, parentId: parent ? parent.id : null });
+    } catch (err) {
+        // 400 = not in Core any more / not the user's own account → stop; anything else (network, data) → try later
+        // Only a definite answer stops a multi-day order; network / database / data errors skip today only.
+        p = { ok: false, code: ['NOT_IN_CORE', 'NO_OWN_KEYS'].includes(err.code) ? 'STOP' : 'NO_DATA', reason: err.message };
+    }
+    if (!p.ok) {
+        await query(`UPDATE core_manual_orders SET status = 'skipped', notified_status = 'skipped', detail = detail || $2 WHERE id = $1`,
+            [r.id, JSON.stringify({ skipped: p.reason || 'not possible', code: p.code || null })]);
+        logger.info('[CoreManual] Scheduled order skipped', { userId: r.user_id, symbol: r.symbol, side: r.side, code: p.code, reason: p.reason });
+        if (parent) await _parentOutcome(parent, r, p);
+        else _tell(r.user_id, `🏛️ *Core* — your scheduled ${r.side} for ${r.symbol} (limit $${r.lim.toFixed(2)}) was NOT sent: ${p.reason || 'no longer possible'} Nothing was traded.`);
+        return 'skipped';
+    }
+    try {
+        var placed = await _place(r.user_id, p, { rowId: r.id, day: r.day, keepCash: !!r.keep_cash && r.side === 'sell', scheduled: true,
+            standing: parent ? { first: !parent.sent_days, endDay: parent.endDay } : null });
+        if (parent) {
+            const after = (await query(`UPDATE core_standing_orders SET sent_days = sent_days + 1, skip_streak = 0 WHERE id = $1 RETURNING status`, [parent.id])).rows[0];
+            if (after && after.status !== 'active' && placed.orderId) {
+                // Canceled while this order was being sent: take it back at once.
+                try {
+                    const { base, headers } = await _ownBroker(r.user_id);
+                    await axios.delete(`${base}/v2/orders/${placed.orderId}`, { headers, timeout: 15000 });
+                    logger.warn('[CoreManual] Multi-day order canceled mid-send — broker order canceled', { userId: r.user_id, symbol: r.symbol, orderId: placed.orderId });
+                } catch (err) { logger.error('[CoreManual] Could not cancel a mid-send order after its multi-day order was canceled', { userId: r.user_id, orderId: placed.orderId, error: err.message }); }
+            }
+        }
+        return 'sent';
+    } catch (err) {
+        // _place already marked the row failed (or recorded a broker order) and logged it.
+        _tell(r.user_id, `🏛️ *Core* — your ${parent ? 'multi-day' : 'scheduled'} ${r.side} for ${r.symbol} could not be sent today: ${err.message}${parent ? ' It will try again next trading day.' : ''}`);
+        return 'failed';
+    }
+}
+
+// ── Multi-day ("standing") orders, 2026-12-24 ────────────────────────────────
+
+const MAX_STANDING_DAYS = 90;
+const _addDays = (day, n) => { const d = new Date(`${day}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+
+/** Last calendar day a multi-day order may run: '1w' = +7 days, '1m' = +1 month, 'date' = until (≤ 90 days). */
+function standingEndDay(duration, startDay, until = null) {
+    if (duration === '1w') return { endDay: _addDays(startDay, 7) };
+    if (duration === '1m') {
+        const d = new Date(`${startDay}T12:00:00Z`), dom = d.getUTCDate();
+        d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + 1);
+        const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+        d.setUTCDate(Math.min(dom, last));
+        return { endDay: d.toISOString().slice(0, 10) };
+    }
+    if (duration === 'date') {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(until || ''))) return { error: 'Pick an end date.' };
+        if (until < startDay) return { error: `The end date must be on or after ${startDay}.` };
+        if (until > _addDays(startDay, MAX_STANDING_DAYS)) return { error: `Pick an end date within ${MAX_STANDING_DAYS} days (by ${_addDays(startDay, MAX_STANDING_DAYS)}).` };
+        return { endDay: until };
+    }
+    return { error: 'Pick how long to keep trying: 1 week, 1 month or until a date.' };
+}
+
+/** Send minute on a given day for when_mode 'open' | 'HH:MM', kept inside that day's session (early closes too). */
+function standingRunMin(whenMode, day) {
+    const closeMin = _closeMin(day);
+    let min = OPEN_MIN + OPEN_DELAY_MIN;
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(whenMode || ''));
+    if (m) min = +m[1] * 60 + +m[2];
+    return Math.min(Math.max(min, OPEN_MIN), closeMin - LAST_SEND_BEFORE_CLOSE_MIN);
+}
+
+/** Total filled so far by a standing order's days. */
+async function _standingFilled(id) {
+    const r = (await query(`SELECT COALESCE(SUM(filled_qty), 0)::float AS qty,
+                                   CASE WHEN SUM(filled_qty) > 0 THEN SUM(filled_qty * filled_price) / SUM(filled_qty) END::float AS avg
+                            FROM core_manual_orders WHERE parent_id = $1`, [id])).rows[0];
+    return { qty: round4(r.qty || 0), avg: r.avg || null };
+}
+const _filledTxt = f => (f.qty > 0 ? `${f.qty} filled in total @ avg $${Number(f.avg).toFixed(2)}` : 'nothing filled');
+
+async function _endStanding(id, status, reason) {
+    const r = (await query(`UPDATE core_standing_orders SET status = $2, end_reason = $3, ended_at = NOW() WHERE id = $1 AND status = 'active'
+                            RETURNING id, user_id, symbol, side, limit_price::float AS lim`, [id, status, reason])).rows[0];
+    if (r) logger.info('[CoreManual] Multi-day order ended', { id, userId: r.user_id, symbol: r.symbol, status, reason });
+    return r || null;
+}
+
+/** What one day's skipped check means for its multi-day order (see design rule 3). */
+async function _parentOutcome(parent, r, p) {
+    if (p.code === 'AT_TARGET' || p.code === 'HOLD_ONLY' || p.code === 'STOP') {
+        const done = p.code === 'AT_TARGET';
+        const ended = await _endStanding(parent.id, done ? 'done' : 'stopped', done ? 'target reached' : p.reason);
+        if (ended) {
+            const f = await _standingFilled(parent.id);
+            _tell(r.user_id, done
+                ? `🏛️ *Core* — multi-day ${r.side} for ${r.symbol} is complete: ${r.symbol} is at its target (${_filledTxt(f)}).`
+                : `🏛️ *Core* — multi-day ${r.side} for ${r.symbol} stopped: ${p.reason} (${_filledTxt(f)}).`);
+        }
+        return;
+    }
+    // Price far from the limit, not enough free cash, data missing: skip today only.
+    const s = (await query(`UPDATE core_standing_orders SET skip_streak = skip_streak + 1 WHERE id = $1 RETURNING skip_streak`, [parent.id])).rows[0];
+    if (s && s.skip_streak === 1) {
+        _tell(r.user_id, `🏛️ *Core* — multi-day ${r.side} for ${r.symbol} (limit $${r.lim.toFixed(2)}) skipped today: ${p.reason} It tries again each trading day until ${parent.endDay}; no more messages until something changes.`);
+    }
+}
+
+/**
+ * Scheduler tick (before runScheduledTick): end multi-day orders past their end date, and make today's
+ * scheduled row for each active one (once per trading day, at its time).
+ */
+async function runStandingTick(now = new Date()) {
+    await ensureTables();
+    const today = etDate(now);
+    const afterClose = _etMinutes(now) >= _closeMin(today);
+    const ending = (await query(`SELECT id, user_id FROM core_standing_orders WHERE status = 'active'
+                                 AND (end_day < $1::date OR (end_day = $1::date AND $2::boolean))`, [today, afterClose])).rows;
+    for (const e of ending) {
+        try { await _refreshOpen(e.user_id); } catch (_) { /* totals may lag a few minutes */ }
+        const ended = await _endStanding(e.id, 'expired', 'end date reached');
+        if (ended) {
+            const f = await _standingFilled(e.id);
+            _tell(ended.user_id, `🏛️ *Core* — multi-day ${ended.side} for ${ended.symbol} (limit $${ended.lim.toFixed(2)}) reached its end date: ${_filledTxt(f)}.`);
+        }
+    }
+    if (!_isTradingDay(today) || _etMinutes(now) > _closeMin(today) - LAST_SEND_BEFORE_CLOSE_MIN) return { ended: ending.length, created: 0 };
+    const active = (await query(`SELECT id, user_id, symbol, side, limit_price::float AS lim, keep_cash, when_mode FROM core_standing_orders
+                                 WHERE status = 'active' AND start_day <= $1::date AND end_day >= $1::date`, [today])).rows;
+    let created = 0;
+    for (const s of active) {
+        let runAt = _etAt(today, standingRunMin(s.when_mode, today));
+        if (runAt < now) runAt = now;
+        // A one-day row for this stock today that never reached the broker doesn't block today's part (cold review #6).
+        await query(`DELETE FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3::date AND order_id IS NULL
+                     AND status IN ('canceled','skipped','expired','failed') AND (parent_id IS NULL OR parent_id <> $4)`, [s.user_id, s.symbol, today, s.id]);
+        // Inserted only while the parent is still active (a Cancel between the SELECT and here wins).
+        const ins = await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, notified_status, run_at, parent_id, detail)
+                                 SELECT $1, $2, $3::date, $4, 0, $5, $6, 'scheduled', 'scheduled', $7, $8, $9
+                                 FROM core_standing_orders WHERE id = $8 AND status = 'active'
+                                 ON CONFLICT (user_id, symbol, et_date) DO NOTHING RETURNING id`,
+            [s.user_id, s.symbol, today, s.side, s.lim, s.keep_cash, runAt.toISOString(), s.id, JSON.stringify({ standing: s.id })]);
+        if (ins.rows.length) created++;
+    }
+    return { ended: ending.length, created };
+}
+
+/**
+ * Start a multi-day order. Body: { symbol, side, limitPrice, keepCash, when: 'now'|'open'|'HH:MM', duration: '1w'|'1m'|'date', until }.
+ * The plan must be valid now, except "not enough free cash" for a buy (it waits for cash). If today's one order
+ * for the stock is already used, it starts on the next trading day.
+ */
+async function createStanding(userId, { symbol, side, limitPrice, keepCash = false, when = 'open', duration, until } = {}, now = new Date()) {
+    await ensureTables();
+    symbol = String(symbol || '').toUpperCase();
+    const fail = (msg, status = 400) => { const e = new Error(msg); e.status = status; throw e; };
+    if (!['sell', 'buy'].includes(side)) fail('side must be sell or buy');
+    if (!(Number(limitPrice) > 0)) fail('Enter a limit price.');
+    const { isMarketOpen } = require('../utils/marketCalendar');
+    let startDay;
+    if (when === 'now') {
+        if (!isMarketOpen(now)) fail('The market is closed — pick "At the open" or a time.');
+        startDay = etDate(now);
+    } else {
+        const t = resolveRunAt(when, now);
+        if (t.error) fail(t.error);
+        startDay = t.day;
+    }
+    const p = await preview(userId, { symbol, side, limitPrice: Number(limitPrice) }, now, { multiDay: true });
+    let note = null;
+    if (!p.ok) {
+        if (p.code === 'DAY_TAKEN') {
+            do { startDay = _addDays(startDay, 1); } while (!_isTradingDay(startDay));
+            note = `Today's order for ${symbol} is already used, so this starts on ${startDay}.`;
+        } else if (p.code === 'NO_CASH' && side === 'buy') {
+            note = `Not enough free cash right now — each day it buys only what is free above your cash reserve.`;
+        } else fail(p.reason || 'Order not possible right now.');
+    }
+    const e = standingEndDay(duration, startDay, until);
+    if (e.error) fail(e.error);
+    const whenMode = when === 'now' ? 'open' : when;
+    let s;
+    try {
+        s = (await query(`INSERT INTO core_standing_orders (user_id, symbol, side, limit_price, keep_cash, when_mode, start_day, end_day)
+                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+            [String(userId), symbol, side, p.limitPrice, !!keepCash && side === 'sell', whenMode, startDay, e.endDay])).rows[0];
+    } catch (err) {
+        if (err.code === '23505') fail(`There is already an active multi-day order for ${symbol}. Cancel it first.`, 409);
+        throw err;
+    }
+    logger.info('[CoreManual] Multi-day order created', { userId, id: s.id, symbol, side, limit: p.limitPrice, startDay, endDay: e.endDay, whenMode });
+    const timeTxt = /^\d/.test(whenMode) ? `${_fmtMin(standingRunMin(whenMode, startDay))} ET` : 'the open (9:35 AM ET)';
+    _tell(userId, `🏛️ *Core* — multi-day ${side} started: ${symbol} ${side === 'buy' ? 'up' : 'down'} to target at limit $${p.limitPrice.toFixed(2)}, sent each trading day at ${timeTxt} from ${startDay} until ${e.endDay}. You get a message on fills and when it ends.`);
+    let first = null;
+    if (when === 'now' && startDay === etDate(now)) {
+        // Today's row right away instead of waiting for the next tick.
+        await runStandingTick(now);
+        const r = (await query(`SELECT id, user_id, symbol, side, limit_price::float AS lim, keep_cash, et_date::text AS day, parent_id
+                                FROM core_manual_orders WHERE parent_id = $1 AND et_date = $2::date AND status = 'scheduled'`, [s.id, startDay])).rows[0];
+        if (r) first = await _sendRow(r, now);
+    }
+    return { ok: true, standing: true, id: s.id, symbol, side, limitPrice: p.limitPrice, startDay, endDay: e.endDay, firstDay: first,
+        message: `Multi-day ${side} for ${symbol} at limit $${p.limitPrice.toFixed(2)}: sent each trading day at ${timeTxt}, ${startDay} → ${e.endDay}, until ${symbol} reaches its target.${note ? ' ' + note : ''}${first === 'sent' ? ' Today\'s order was sent.' : ''}` };
+}
+
+/** Cancel one of this user's multi-day orders, and today's part of it (in the app, or at the broker if resting). */
+async function cancelStanding(userId, id) {
+    await ensureTables();
+    const own = (await query(`SELECT id FROM core_standing_orders WHERE id = $1 AND user_id = $2`, [Number(id), String(userId)])).rows[0];
+    if (!own) { const e = new Error('Order not found.'); e.status = 404; throw e; }
+    const ended = await _endStanding(own.id, 'canceled', 'canceled by you');
+    if (!ended) { const e = new Error('This multi-day order has already ended.'); e.status = 400; throw e; }
+    const kids = (await query(`SELECT id, status FROM core_manual_orders WHERE parent_id = $1 AND status NOT IN ('filled','canceled','expired','rejected','failed','skipped','done_for_day')`, [own.id])).rows;
+    let note = '';
+    for (const k of kids) {
+        try { await cancelOrder(userId, k.id); } catch (err) { note = ` Today's order: ${err.message}`; }
+    }
+    return { ok: true, message: `Multi-day order for ${ended.symbol} canceled.${note}`, orders: await listOrders(userId), standing: await listStanding(userId) };
+}
+
+/** The Core page's multi-day orders, newest first, with totals. */
+async function listStanding(userId) {
+    await ensureTables();
+    const rows = (await query(`SELECT s.id, s.symbol, s.side, s.limit_price::float AS "limitPrice", s.keep_cash AS "keepCash", s.when_mode AS "whenMode",
+                                      s.start_day::text AS "startDay", s.end_day::text AS "endDay", s.status, s.end_reason AS "endReason",
+                                      s.sent_days AS "sentDays", s.created_at AS "createdAt",
+                                      COALESCE((SELECT SUM(filled_qty) FROM core_manual_orders c WHERE c.parent_id = s.id), 0)::float AS "filledQty",
+                                      (SELECT SUM(filled_qty * filled_price) / NULLIF(SUM(filled_qty), 0) FROM core_manual_orders c WHERE c.parent_id = s.id)::float AS "avgPrice"
+                               FROM core_standing_orders s WHERE s.user_id = $1 ORDER BY (s.status = 'active') DESC, s.created_at DESC LIMIT 30`, [String(userId)])).rows;
+    return rows.map(r => ({ ...r, filledQty: round4(r.filledQty || 0) }));
+}
+
+/**
+ * Symbols Core's automatic daily buy must leave alone (design rule 7): an active multi-day order on them (a limit buy —
+ * Core would otherwise buy near the market and the limit wouldn't matter; or a sell — Core would buy back what the
+ * user is selling down, cold review #15), or a one-day manual buy scheduled / resting today.
+ */
+async function coreSkipSymbols(userId, now = new Date()) {
+    await ensureTables();
+    const r = await query(`SELECT symbol FROM core_standing_orders WHERE user_id = $1 AND status = 'active'
+                           UNION
+                           SELECT symbol FROM core_manual_orders WHERE user_id = $1 AND side = 'buy' AND et_date = $2::date
+                             AND status IN ('scheduled','submitting','new','accepted','pending_new','partially_filled','held')`,
+        [String(userId), etDate(now)]);
+    return new Set(r.rows.map(x => x.symbol));
+}
+
+/** The 5-minute tick: make today's parts of multi-day orders, then send whatever is due. */
+async function runCoreOrderTicks(now = new Date()) {
+    await runStandingTick(now).catch(err => logger.warn('[CoreManual] Multi-day tick failed', { error: err.message }));
+    return runScheduledTick(now);
+}
+
+/**
+ * Core targets were saved (cold review #12): a multi-day order on a stock that left Core or went to 0% stops now,
+ * and today's resting part is canceled.
+ */
+async function onCoreTargetsChanged(userId, holdings) {
+    await ensureTables();
+    const keep = new Set((holdings || []).filter(h => Number(h.targetPct) > 0).map(h => String(h.symbol).toUpperCase()));
+    const active = (await query(`SELECT id, symbol, side FROM core_standing_orders WHERE user_id = $1 AND status = 'active'`, [String(userId)])).rows;
+    for (const a of active.filter(x => !keep.has(x.symbol))) {
+        const ended = await _endStanding(a.id, 'stopped', `${a.symbol} was removed from Core or set to 0%`);
+        if (!ended) continue;
+        const kids = (await query(`SELECT id FROM core_manual_orders WHERE parent_id = $1 AND status NOT IN ('filled','canceled','expired','rejected','failed','skipped','done_for_day')`, [a.id])).rows;
+        for (const k of kids) await cancelOrder(userId, k.id).catch(() => {});
+        _tell(userId, `🏛️ *Core* — multi-day ${a.side} for ${a.symbol} stopped: ${a.symbol} was removed from Core or set to 0%.`);
+    }
 }
 
 const FINAL = new Set(['filled', 'canceled', 'expired', 'rejected', 'failed', 'done_for_day', 'skipped']);
@@ -576,7 +937,7 @@ async function listOrders(userId) {
     const r = await query(
         `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS "limitPrice", keep_cash AS "keepCash", status,
                 filled_qty::float AS "filledQty", filled_price::float AS "filledPrice", created_at AS "createdAt", et_date::text AS "etDate",
-                run_at AS "runAt", detail->>'skipped' AS "skipReason"
+                run_at AS "runAt", detail->>'skipped' AS "skipReason", parent_id AS "parentId"
          FROM core_manual_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [String(userId)]);
     return r.rows.map(x => ({ ...x, open: !FINAL.has(x.status) }));
 }
@@ -610,6 +971,14 @@ async function cancelOrder(userId, id) {
     return { ok: true, orders: await listOrders(userId) };
 }
 
+/** After a multi-day order's day fills: if the stock is now at its target, the multi-day order is complete. */
+async function _checkStandingDone(uid, r) {
+    const p = await preview(uid, { symbol: r.symbol, side: r.side, limitPrice: r.lim }, new Date(), { excludeId: r.id, parentId: r.parent_id, quick: true });
+    if (p.ok || p.code !== 'AT_TARGET') return;
+    const ended = await _endStanding(r.parent_id, 'done', 'target reached');
+    if (ended) _tell(uid, `🏛️ *Core* — multi-day ${r.side} for ${r.symbol} is complete: ${r.symbol} is at its target (${_filledTxt(await _standingFilled(r.parent_id))}).`);
+}
+
 /**
  * Scheduler tick (every 5 min, 24/7 is fine — it only reads rows that are still open): tells each user by Telegram
  * when a resting Core order fills, partly fills, expires or is canceled, and tops up "keep as cash".
@@ -625,7 +994,7 @@ async function runOrderWatchTick() {
             await _refreshOpen(uid);
             await syncKeepCash(uid).catch(() => {});
             const rows = (await query(
-                `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS lim, status, filled_qty::float AS fq, filled_price::float AS fp, notified_status
+                `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS lim, status, filled_qty::float AS fq, filled_price::float AS fp, notified_status, parent_id
                  FROM core_manual_orders WHERE user_id = $1 AND order_id IS NOT NULL AND created_at > NOW() - INTERVAL '10 days'
                    AND COALESCE(notified_status,'') <> status`, [uid])).rows;
             for (const r of rows) {
@@ -635,8 +1004,15 @@ async function runOrderWatchTick() {
                 else if (r.status === 'expired') msg = `🏛️ *Core* — your ${r.side} order for ${r.qty} ${r.symbol} at limit $${r.lim.toFixed(2)} expired at the close${r.fq > 0 ? ` (${r.fq} filled @ $${Number(r.fp).toFixed(2)})` : ' unfilled'}.`;
                 else if (r.status === 'rejected') msg = `🏛️ *Core* — the broker rejected your ${r.side} order for ${r.symbol}. Nothing was traded.`;
                 else if (r.status === 'canceled') msg = `🏛️ *Core* — your ${r.side} order for ${r.symbol} was canceled${r.fq > 0 ? ` (${r.fq} filled @ $${Number(r.fp).toFixed(2)} before that)` : ''}.`;
+                if (r.parent_id) {
+                    // One day of a multi-day order: quiet when nothing happened (unfilled expiry, or canceled), and
+                    // a fill that brings the stock to its target ends the multi-day order right away (cold review #11).
+                    if ((r.status === 'expired' && !(r.fq > 0)) || r.status === 'canceled') msg = null;
+                    else if (msg) msg = msg.replace('🏛️ *Core* — your ', '🏛️ *Core* — multi-day: your ');
+                }
                 await query(`UPDATE core_manual_orders SET notified_status = $2 WHERE id = $1`, [r.id, r.status]); // quiet states (new, accepted…) just advance
                 if (msg) require('./telegramAlertService').sendMessage(uid, msg).catch(() => {});
+                if (r.parent_id && r.status === 'filled') await _checkStandingDone(uid, r).catch(err => logger.warn('[CoreManual] Done-check failed', { error: err.message }));
             }
         } catch (err) {
             logger.warn('[CoreManual] Order watch failed', { userId: uid, error: err.message });
@@ -645,9 +1021,10 @@ async function runOrderWatchTick() {
 }
 
 module.exports = {
-    listOrders, cancelOrder, runOrderWatchTick, runScheduledTick,
-    preview, execute, schedule, releaseHeldCash, getHeldCash, syncKeepCash, ensureTables,
+    listOrders, cancelOrder, runOrderWatchTick, runScheduledTick, runCoreOrderTicks,
+    preview, execute, schedule, createStanding, cancelStanding, listStanding, runStandingTick,
+    coreSkipSymbols, openBuyNotional, onCoreTargetsChanged, releaseHeldCash, getHeldCash, syncKeepCash, ensureTables,
     // pure, for tests
     suggestedLimit, checkLimit, planSell, planBuy, fifoSale, washSaleRisk, roundPrice, MIN_ORDER_USD,
-    nextSessionDay, sessionInfo, resolveRunAt,
+    nextSessionDay, sessionInfo, resolveRunAt, standingEndDay, standingRunMin, PASSIVE_MAX_MULTIDAY,
 };

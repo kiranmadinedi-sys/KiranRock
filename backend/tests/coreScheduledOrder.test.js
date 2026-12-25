@@ -137,6 +137,30 @@ describe('scheduled Core orders — the send tick', () => {
         expect(tg.sendMessage.mock.calls[0][1]).toMatch(/was not sent/);
     });
 
+    test('broker call errors but the order exists: found by its own client_order_id, recorded as sent', async () => {
+        rows.push(sched());
+        broker.buyMarket.mockRejectedValueOnce(new Error('socket hang up'));
+        const ax = require('axios');
+        ax.get.mockImplementation(async (url, cfg) => url.endsWith('/v2/orders:by_client_order_id')
+            ? { data: cfg.params.client_order_id === 'core-manual-7' ? { id: 'ord-77', side: 'buy', status: 'new', filled_qty: '0' } : null }
+            : { data: [] });
+        await m.runScheduledTick(new Date('2026-12-24T14:40:00Z'));
+        expect(rows[0]).toMatchObject({ status: 'new', order_id: 'ord-77' });
+        // never a list lookup by symbol (it could pick up a Core GTC order on the same stock)
+        expect(ax.get.mock.calls.some(([u, cfg]) => /\/v2\/orders$/.test(u) && cfg?.params?.symbols)).toBe(false);
+    });
+
+    test('broker call errors and the id is unknown at the broker (404) → failed, not matched to another order', async () => {
+        rows.push(sched());
+        broker.buyMarket.mockRejectedValueOnce(new Error('socket hang up'));
+        require('axios').get.mockImplementation(async (url) => {
+            if (url.endsWith('/v2/orders:by_client_order_id')) { const e = new Error('404'); e.response = { status: 404 }; throw e; }
+            return { data: [{ id: 'gtc-1', side: 'buy', client_order_id: 'core-gtc-3-1', status: 'new' }] };
+        });
+        await m.runScheduledTick(new Date('2026-12-24T14:40:00Z'));
+        expect(rows[0].order_id).toBeUndefined();
+    });
+
     test('Cancel before it is sent stays in the app (no broker call), and the tick then skips it', async () => {
         rows.push(sched());
         await m.cancelOrder('u1', 7);

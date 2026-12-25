@@ -504,19 +504,20 @@ async function _place(userId, p, { rowId, day, keepCash, scheduled = false, stan
         clientOrderId: `core-manual-${rowId}`, // find it at the broker after a crash; the EOD sweep spares it
         safetyOptions: { enforceNotionalLimit: false } };
     let res;
-    const startedAt = new Date(Date.now() - 5000).toISOString();
     try {
         res = side === 'sell' ? await broker.sellMarket(userId, symbol, p.qty, meta) : await broker.buyMarket(userId, symbol, p.qty, meta);
     } catch (err) {
         // The order may have reached the broker (even filled) and only the app's own bookkeeping failed afterwards.
         // Ask the broker before telling the user it failed.
+        // Look it up by its own client_order_id only: another recent order on the symbol (e.g. a Core GTC order
+        // held at Alpaca) must never be mistaken for this one (cold review 2026-12-25).
         let o = null;
         try {
             const { base, headers } = await _ownBroker(userId);
-            const list = (await axios.get(`${base}/v2/orders`, { headers, timeout: 15000,
-                params: { status: 'all', symbols: symbol, after: startedAt, limit: 10, direction: 'desc' } })).data || [];
-            o = list.find(x => x.side === side) || null;
-        } catch (_) { /* fall through: unknown */ }
+            o = (await axios.get(`${base}/v2/orders:by_client_order_id`, { headers, timeout: 15000,
+                params: { client_order_id: meta.clientOrderId } })).data || null;
+            if (o && (o.side !== side || !o.id)) o = null;
+        } catch (_) { /* 404 = never reached the broker; other errors: unknown, treated as not placed */ }
         if (!o) {
             await query(`UPDATE core_manual_orders SET status = 'failed', notified_status = 'failed', detail = detail || $2 WHERE id = $1`,
                 [rowId, JSON.stringify({ error: err.message })]);

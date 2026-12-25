@@ -3366,7 +3366,11 @@ async function executeAutonomousTrading(userId) {
                         // Entry buys only. A buy STOP is a short position's protection (paper bear side,
                         // 2026-11-20) — cancelling it on a downgrade would leave the short unprotected at the
                         // worst moment. Option orders belong to the options tests, not the swing bot.
+                        // Core orders (client_order_id "core-…") are the user's own long-term limit orders, not swing
+                        // entries — a regime change must not cancel them (cold review 2026-12-25).
+                        const { isCoreOrder } = require('../utils/coreOrderIds');
                         const pendingBuys = (openOrders || []).filter(o => o.side === 'buy'
+                            && !isCoreOrder(o)
                             && !['stop', 'stop_limit', 'trailing_stop'].includes(o.type)
                             && (o.asset_class || 'us_equity') === 'us_equity');
                         for (const o of pendingBuys) {

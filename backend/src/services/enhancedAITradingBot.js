@@ -10,6 +10,7 @@ const holdingsDb = require('./holdingsDatabaseService');
 const tradesDb = require('./tradesDatabaseService');
 const { query } = require('../config/database');
 const { logger, aiTradingLogger } = require('../utils/logger');
+const liquidityGate = require('../utils/liquidityGate');
 
 // Persist live PANTHEON scores to live_score_cache after each scan cycle.
 // Signals page reads these and overlays them on the nightly scan scores during market hours.
@@ -4155,6 +4156,7 @@ async function executeAutonomousTrading(userId) {
                 _recordRejection(remaining, userId, reason, detail);
             }
         };
+        let _liqIsLive; // live/paper flag for the liquidity gate, read once per cycle
         for (const [_oppIdx, opportunity] of _oppList.entries()) {
             if (trades.length >= sessionRiskConfig.maxDailyTrades) {
                 _recordRejectionForRemaining(_oppIdx, 'daily_trade_cap', `cap=${sessionRiskConfig.maxDailyTrades}`);
@@ -4474,6 +4476,23 @@ async function executeAutonomousTrading(userId) {
                 });
                 _recordRejection(opportunity, userId, 'extension_guard', `+${_distSma20.toFixed(1)}% above SMA20`);
                 continue;
+            }
+
+            // ── Liquidity gate (2026-12-25) — median daily dollar volume ≥ $1M from daily_bars.
+            // Covers fractional AND whole-share buys (the 0.5%-of-volume clip below skips itself
+            // when avgVolume is missing — how MDEV got through). Paper enforced; live shadow
+            // until the owner approves (utils/liquidityGate.js).
+            {
+                if (_liqIsLive === undefined) {
+                    const _lc = await userDb.getUserAlpacaCredentials(userId).catch(() => ({ isPaper: false }));
+                    _liqIsLive = _lc?.isPaper === false;
+                }
+                const _liq = await liquidityGate.checkBuy({ userId, symbol: opportunity.symbol, isLive: _liqIsLive, source: 'swing' });
+                if (!_liq.allow) {
+                    _recordRejection(opportunity, userId, 'liquidity_gate',
+                        _liq.medianDollarVol != null ? `median $/day ${Math.round(_liq.medianDollarVol)} < 1M` : _liq.reason);
+                    continue;
+                }
             }
 
             // Unknown sector guard — when sector is unresolved, PANTHEON's sector momentum,

@@ -207,11 +207,21 @@ async function scanExtendedHoursForUser(user) {
         Math.max(0, accountInfo.cashBalance - promised) * 0.5
     ));
 
+    let _liqIsLive; // read once per tick, only if a candidate gets this far
     for (const opp of candidates) {
         const shares = Math.floor(positionSize / opp.price);
         // Alpaca does not accept notional/fractional orders in extended sessions —
         // whole shares only. Skip rather than round up into an oversized position.
         if (shares < 1) continue;
+
+        // Liquidity gate (2026-12-25): thin names are even harder to exit outside regular
+        // hours. Paper enforced; live shadow until the owner approves (utils/liquidityGate.js).
+        if (_liqIsLive === undefined) {
+            const _lc = await require('./userDatabaseService').getUserAlpacaCredentials(userId).catch(() => ({ isPaper: false }));
+            _liqIsLive = _lc?.isPaper === false;
+        }
+        const _liq = await require('../utils/liquidityGate').checkBuy({ userId, symbol: opp.symbol, isLive: _liqIsLive, source: 'extended_hours' });
+        if (!_liq.allow) continue;
 
         // Same fresh, cross-cycle slot check the regular-hours buy loop uses.
         if (maxPositions) {

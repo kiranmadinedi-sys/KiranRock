@@ -9,6 +9,8 @@ jest.mock('../src/services/brokerService', () => ({ getAccountInfo: jest.fn(), b
 jest.mock('../src/services/holdingsDatabaseService', () => ({ getUserHoldings: jest.fn() }));
 jest.mock('../src/services/telegramAlertService', () => ({ sendMessage: jest.fn().mockResolvedValue() }));
 jest.mock('../src/services/marketRegimeService', () => ({ getMarketRegime: jest.fn() }));
+jest.mock('../src/utils/liquidityGate', () => ({ checkBuy: jest.fn().mockResolvedValue({ allow: true }) }));
+jest.mock('../src/services/userDatabaseService', () => ({ getUserAlpacaCredentials: jest.fn().mockResolvedValue({ isPaper: true }) }));
 jest.mock('../src/utils/logger', () => ({ logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } }));
 
 const { query } = require('../src/config/database');
@@ -18,6 +20,13 @@ const holdingsDb = require('../src/services/holdingsDatabaseService');
 const regimeSvc = require('../src/services/marketRegimeService');
 const coreSvc = require('../src/services/coreHoldingsService');
 const { scanExtendedHoursForUser } = require('../src/services/extendedHoursTradingService');
+const liquidityGate = require('../src/utils/liquidityGate');
+const userDbMock = require('../src/services/userDatabaseService');
+// jest config resets mock implementations, so set them per test
+beforeEach(() => {
+    liquidityGate.checkBuy.mockResolvedValue({ allow: true });
+    userDbMock.getUserAlpacaCredentials.mockResolvedValue({ isPaper: true });
+});
 
 /**
  * 2026-10-06: the extended-hours entry path had no account-level position cap — the
@@ -76,6 +85,14 @@ describe('extended-hours entries respect max_open_positions', () => {
         await scanExtendedHoursForUser(user);
         // $500 extended-hours notional cap / $300 → 1 whole share
         expect(broker.buyLimitExtendedHours).toHaveBeenCalledWith('user-1', 'SNOW', 1, expect.any(Object));
+    });
+
+    test('a stock that trades too little is not bought (liquidity gate, 2026-12-25)', async () => {
+        holdingsDb.getUserHoldings.mockResolvedValue(held(3));
+        liquidityGate.checkBuy.mockResolvedValueOnce({ allow: false, reason: 'low_dollar_volume' });
+        await scanExtendedHoursForUser(user);
+        expect(liquidityGate.checkBuy).toHaveBeenCalledWith(expect.objectContaining({ symbol: 'SNOW', isLive: false, source: 'extended_hours' }));
+        expect(broker.buyLimitExtendedHours).not.toHaveBeenCalled();
     });
 });
 

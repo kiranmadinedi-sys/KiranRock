@@ -142,6 +142,10 @@ router.put('/broker', async (req, res) => {
             return res.status(400).json({ error: 'Key ID looks invalid — check you copied it correctly' });
         }
 
+        // A Core whole-share order held at Alpaca would be stranded in the old account (cold review 2026-12-25).
+        if (await require('../services/coreManualOrderService').hasOpenGtc(req.userId)) {
+            return res.status(409).json({ error: 'You have a Core multi-day order held at Alpaca. Cancel it on the Core page first, then change your Alpaca keys.' });
+        }
         await userDb.saveUserAlpacaCredentials(req.userId, { keyId, secretKey, isPaper });
 
         // Quick connection test using the provided credentials
@@ -175,6 +179,10 @@ router.put('/broker', async (req, res) => {
  */
 router.delete('/broker', async (req, res) => {
     try {
+        // A Core whole-share order held at Alpaca would be stranded in the old account (cold review 2026-12-25).
+        if (await require('../services/coreManualOrderService').hasOpenGtc(req.userId)) {
+            return res.status(409).json({ error: 'You have a Core multi-day order held at Alpaca. Cancel it on the Core page first, then change your Alpaca keys.' });
+        }
         await userDb.clearUserAlpacaCredentials(req.userId);
         res.json({ cleared: true, message: 'Reverted to shared account credentials' });
     } catch (err) {

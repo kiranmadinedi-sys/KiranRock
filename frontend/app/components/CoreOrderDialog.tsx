@@ -90,6 +90,11 @@ export default function CoreOrderDialog({ symbol, side, onClose, onDone }: {
 
     const isSell = side === 'sell';
     const scheduled = when !== 'now' || multi;
+    // 2026-12-25: a multi-day order of at least one whole share is ONE good-till-canceled order held at Alpaca
+    // (the fraction is left for Core's daily top-up); less than one share is sent as a day order each trading day.
+    const whole = p?.ok && p.qty ? Math.floor(p.qty + 1e-9) : 0;
+    const held = multi && whole >= 1;
+    const frac = p?.ok && p.qty ? +(p.qty - whole).toFixed(4) : 0;
     // A multi-day order may still be started when today's slot is used (it starts next trading day) or cash is short today.
     const canSubmit = !!p && (p.ok || (multi && (p.code === 'DAY_TAKEN' || (p.code === 'NO_CASH' && !isSell))))
         && (!multi || duration !== 'date' || !!until);
@@ -140,15 +145,20 @@ export default function CoreOrderDialog({ symbol, side, onClose, onDone }: {
                                         className="px-2 py-1 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900" />
                                 )}
                             </div>
-                            {multi && (
+                            {held && (
                                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                                    Alpaca doesn&apos;t keep fractional orders overnight, so the app sends a fresh day limit order at the same price each trading day, at the time below, until {symbol} reaches its target or the end date (90 days at most). Each day the share count is recalculated from what you then hold{isSell ? '' : ' and the free cash'}. While it is active, Core&apos;s automatic daily run leaves {symbol} alone. You get a Telegram message when it starts, on fills, and when it ends. Cancel any time from &quot;Core orders&quot;.
+                                    <span className="font-medium text-slate-700 dark:text-slate-200">{whole} whole shares held at Alpaca:</span> one good-till-canceled limit order that waits at Alpaca all through market hours (9:30 AM–4:00 PM ET; not pre-market or after-hours), even if this computer is off, until it fills, you cancel it, or the end date (90 days at most).{frac > 0 ? ` The fraction (≈${frac} share ≈ ${money(frac * (p?.limitPrice || 0))}) is left out — Core's daily top-up buys small gaps after the order ends.` : ''} Every trading day the app checks it: if your target or account changes, it only ever makes the order smaller, never larger. While it is active, Core&apos;s automatic daily run leaves {symbol} alone. You get a Telegram message when it is placed, on fills, and when it ends. Cancel any time from &quot;Core orders&quot;.
+                                </div>
+                            )}
+                            {multi && !held && (
+                                <div className="text-xs text-slate-500 dark:text-slate-400">
+                                    {p?.ok ? 'Less than one whole share: ' : ''}Alpaca doesn&apos;t keep fractional orders overnight, so the app sends a fresh day limit order at the same price each trading day, at the time below, until {symbol} reaches its target or the end date (90 days at most). Each day the share count is recalculated from what you then hold{isSell ? '' : ' and the free cash'}. If it is one whole share or more on the start day, it is held at Alpaca instead. While it is active, Core&apos;s automatic daily run leaves {symbol} alone. You get a Telegram message when it starts, on fills, and when it ends. Cancel any time from &quot;Core orders&quot;.
                                 </div>
                             )}
                         </div>
                         {p.session && (
                             <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 space-y-1">
-                                <div className="font-medium">{multi ? 'Daily send time' : 'When to send it'}</div>
+                                <div className="font-medium">{held ? 'When to place it at Alpaca' : multi ? 'Daily send time' : 'When to send it'}</div>
                                 {!p.marketOpen && (
                                     <div className="text-xs text-amber-700 dark:text-amber-300">
                                         The market is closed now. Next session: {dayLabel}, {p.session.openEt}–{p.session.closeEt} ET{p.session.earlyClose ? ' (early close)' : ''}.
@@ -178,7 +188,9 @@ export default function CoreOrderDialog({ symbol, side, onClose, onDone }: {
                         {p.ok && (
                             <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 space-y-1">
                                 <div className="font-medium">
-                                    {isSell ? 'Sell' : 'Buy'} {p.qty} shares at limit {money(p.limitPrice)} ≈ {money(isSell ? p.estProceeds : p.estCost)}
+                                    {held
+                                        ? <>{isSell ? 'Sell' : 'Buy'} {whole} whole shares at limit {money(p.limitPrice)} ≈ {money(whole * p.limitPrice)}, held at Alpaca</>
+                                        : <>{isSell ? 'Sell' : 'Buy'} {p.qty} shares at limit {money(p.limitPrice)} ≈ {money(isSell ? p.estProceeds : p.estCost)}</>}
                                 </div>
                                 {!isSell && p.limitedByCash && <div className="text-amber-600 dark:text-amber-400">Limited by cash: only {money(p.freeUsd)} is free above your cash reserve.</div>}
                                 {isSell && p.tax && !p.tax.error && (
@@ -189,9 +201,10 @@ export default function CoreOrderDialog({ symbol, side, onClose, onDone }: {
                                 )}
                                 {isSell && p.tax?.error && <div className="text-slate-500">{p.tax.error}</div>}
                                 {isSell && p.washSale && <div className="text-amber-600 dark:text-amber-400">Wash-sale risk: part of this sale is at a loss and {symbol} was bought in the last 30 days — that loss may be postponed for tax.</div>}
-                                {p.fillNote && <div className="text-amber-600 dark:text-amber-400">{p.fillNote}</div>}
-                                {p.cancelNote && <div className="text-xs text-slate-500 dark:text-slate-400">{p.cancelNote}</div>}
-                                <div className="text-xs text-slate-500 dark:text-slate-400">{scheduled ? 'Estimate at today’s prices. ' : ''}{multi ? 'A new day limit order each trading day; any unfilled part expires at that day’s close.' : 'Day limit order (expires at that day’s close).'} Tax figures are estimates; Alpaca&apos;s 1099 is final. Not tax advice.</div>
+                                {p.fillNote && !held && <div className="text-amber-600 dark:text-amber-400">{p.fillNote}</div>}
+                                {held && p.fillNote && <div className="text-amber-600 dark:text-amber-400">Your limit is {isSell ? 'above' : 'below'} the current price — it fills only if {symbol} trades at {money(p.limitPrice)} or {isSell ? 'higher' : 'lower'} during market hours before the end date.</div>}
+                                {p.cancelNote && !multi && <div className="text-xs text-slate-500 dark:text-slate-400">{p.cancelNote}</div>}
+                                <div className="text-xs text-slate-500 dark:text-slate-400">{scheduled ? 'Estimate at today’s prices. ' : ''}{held ? 'Good-till-canceled limit order at Alpaca, whole shares only.' : multi ? 'A new day limit order each trading day; any unfilled part expires at that day’s close.' : 'Day limit order (expires at that day’s close).'} Tax figures are estimates; Alpaca&apos;s 1099 is final. Not tax advice.</div>
                             </div>
                         )}
                         {p.ok && isSell && (

@@ -92,7 +92,7 @@ describe('scheduled Core orders — the send tick', () => {
                 if (!r) return { rows: [] };
                 r.status = 'canceled'; return { rows: [{ id: r.id }] };
             }
-            if (/SELECT id, symbol, side, status, order_id FROM core_manual_orders WHERE id = \$1 AND user_id = \$2/.test(sql))
+            if (/SELECT id, symbol, side, status, order_id, tif, parent_id FROM core_manual_orders WHERE id = \$1 AND user_id = \$2/.test(sql))
                 return { rows: rows.filter(r => r.id === params[0] && r.user_id === params[1]).map(r => ({ ...r, order_id: r.order_id || null })) };
             if (/held_cash_usd::float AS v/.test(sql)) return { rows: [{ v: 0 }] };
             return { rows: [] };

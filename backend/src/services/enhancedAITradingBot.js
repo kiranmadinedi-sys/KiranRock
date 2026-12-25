@@ -3205,6 +3205,9 @@ async function _reservePositionSlot(userId, symbol, maxPositions) {
         const orders = await brokerService.getOpenOrders(userId);
         brokerPendingBuys = orders
             .filter(o => o.side === 'buy' && !String(o.symbol).includes('/')) // crypto has its own book
+            // A Core order (client_order_id "core-…", e.g. a whole-share order held at Alpaca for weeks) is not a
+            // swing position and must not use up a swing slot (cold review 2026-12-25).
+            .filter(o => !require('../utils/coreOrderIds').isCoreOrder(o) && !coreSymbols.has(String(o.symbol).toUpperCase()))
             .map(o => String(o.symbol).toUpperCase());
     } catch (err) {
         logger.warn('[SlotGuard] Could not read open orders — counting holdings + in-process reservations only', {
@@ -3555,6 +3558,23 @@ async function executeAutonomousTrading(userId) {
                 logger.warn('[CashGuard] Could not fetch Alpaca account — no new buys this cycle (DB balance is not trusted)', {
                     userId, err: bpErr.message
                 });
+            }
+        }
+
+        // 2026-12-25: cash already promised to resting buy orders (Core orders held at Alpaca for weeks, scheduled
+        // Core buys, any other limit buy). Alpaca's cash doesn't drop for them, so without this swing could spend it
+        // and the waiting order would then fill on margin. Fails CLOSED: no new swing buys this cycle if the open
+        // orders can't be read (cold review of the Core GTC design).
+        if (!sessionRiskConfig._accountUnverified) {
+            try {
+                const promised = require('../utils/openOrderCash').openBuyNotionalOf(await brokerService.getOpenOrders(userId));
+                if (promised > 0) {
+                    availableBalance = Math.max(0, availableBalance - promised);
+                    logger.info('[CashGuard] Carved out cash promised to open buy orders', { userId, promised: promised.toFixed(2), availableBalance: availableBalance.toFixed(2) });
+                }
+            } catch (ooErr) {
+                sessionRiskConfig._openOrdersUnverified = true; // blocks new buys only (drawdown / loss checks unchanged)
+                logger.warn('[CashGuard] Could not read open orders — no new buys this cycle', { userId, err: ooErr.message });
             }
         }
 
@@ -4998,6 +5018,10 @@ async function executeAutonomousTrading(userId) {
             if (shares > 0) {
                 if (sessionRiskConfig._accountUnverified) {
                     logger.warn('[CashGuard] Skipping buy — broker account could not be read this cycle', { userId, symbol: opportunity.symbol });
+                    continue;
+                }
+                if (sessionRiskConfig._openOrdersUnverified) {
+                    logger.warn('[CashGuard] Skipping buy — open orders could not be read this cycle (promised cash unknown)', { userId, symbol: opportunity.symbol });
                     continue;
                 }
                 // DRAWDOWN Level 2: paper-only mode blocks live new buys

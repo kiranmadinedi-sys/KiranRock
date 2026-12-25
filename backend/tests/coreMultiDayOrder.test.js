@@ -39,7 +39,7 @@ describe('multi-day Core orders — daily ticks', () => {
         jest.resetModules();
         nextId = 100;
         standing = [{ id: 1, user_id: 'u1', symbol: 'ANT', side: 'buy', lim: 146, keep_cash: false, when_mode: 'open',
-            start_day: MON, end_day: '2027-01-04', status: 'active', skip_streak: 0, sent_days: 0 }];
+            start_day: MON, end_day: '2027-01-04', status: 'active', skip_streak: 0, sent_days: 0, mode: 'daily' }];
         orders = [];
         account = { portfolioValue: 11000, cashBalance: 2300 };
         positions = [{ symbol: 'ANT', qty: '6', marketValue: '900' }];
@@ -60,6 +60,10 @@ describe('multi-day Core orders — daily ticks', () => {
         jest.doMock('../src/services/dataProvider', () => ({ getQuote: jest.fn(async () => ({ price: 120 })) }));
         jest.doMock('../src/services/userDatabaseService', () => ({ getUserAlpacaCredentials: jest.fn().mockResolvedValue({ keyId: 'k', secretKey: 's', isPaper: false, source: 'user' }) }));
         jest.doMock('../src/services/telegramAlertService', () => ({ sendMessage: jest.fn().mockResolvedValue() }));
+        jest.doMock('../src/services/tradingControlService', () => ({
+            getGlobalTradingControl: jest.fn().mockResolvedValue({ globalTradingEnabled: true }),
+            getUserTradingControls: jest.fn().mockResolvedValue({ emergencyStopEnabled: false }),
+        }));
         jest.doMock('axios', () => ({ get: jest.fn().mockResolvedValue({ data: [] }), delete: jest.fn().mockResolvedValue({}) }));
         m = require('../src/services/coreManualOrderService');
         query = require('../src/config/database').query;
@@ -71,20 +75,20 @@ describe('multi-day Core orders — daily ticks', () => {
             // ── core_standing_orders
             if (/SELECT id, user_id FROM core_standing_orders WHERE status = 'active'/.test(sql))
                 return { rows: standing.filter(s => s.status === 'active' && (s.end_day < p[0] || (s.end_day === p[0] && p[1]))) };
-            if (/UPDATE core_standing_orders SET status = \$2, end_reason = \$3/.test(sql)) {
+            if (/UPDATE core_standing_orders SET status = CASE WHEN mode = 'gtc' THEN 'ending' ELSE \$2 END/.test(sql)) {
                 const s = S(p[0]); if (!s || s.status !== 'active') return { rows: [] };
-                Object.assign(s, { status: p[1], end_reason: p[2] }); return { rows: [s] };
+                Object.assign(s, { status: s.mode === 'gtc' ? 'ending' : p[1], pending_status: p[1], end_reason: p[2] }); return { rows: [s] };
             }
-            if (/FROM core_standing_orders\s+WHERE status = 'active' AND start_day <= \$1::date/.test(sql))
-                return { rows: standing.filter(s => s.status === 'active' && s.start_day <= p[0] && s.end_day >= p[0]) };
+            if (/FROM core_standing_orders\s+WHERE status = 'active' AND mode = 'daily' AND start_day <= \$1::date/.test(sql))
+                return { rows: standing.filter(s => s.status === 'active' && s.mode === 'daily' && s.start_day <= p[0] && s.end_day >= p[0]) };
             if (/SELECT id, status, end_day::text AS "endDay", sent_days, skip_streak FROM core_standing_orders WHERE id = \$1/.test(sql))
                 return { rows: S(p[0]) ? [{ ...S(p[0]), endDay: S(p[0]).end_day }] : [] };
-            if (/SELECT id, side, end_day::text AS "endDay" FROM core_standing_orders WHERE user_id = \$1 AND symbol = \$2 AND status = 'active'/.test(sql))
-                return { rows: standing.filter(s => s.user_id === p[0] && s.symbol === p[1] && s.status === 'active').map(s => ({ ...s, endDay: s.end_day })) };
+            if (/SELECT id, side, status, end_day::text AS "endDay" FROM core_standing_orders WHERE user_id = \$1 AND symbol = \$2 AND status IN \('active','ending'\)/.test(sql))
+                return { rows: standing.filter(s => s.user_id === p[0] && s.symbol === p[1] && ['active', 'ending'].includes(s.status)).map(s => ({ ...s, endDay: s.end_day })) };
             if (/SET skip_streak = skip_streak \+ 1/.test(sql)) { const s = S(p[0]); s.skip_streak++; return { rows: [{ skip_streak: s.skip_streak }] }; }
             if (/SET sent_days = sent_days \+ 1, skip_streak = 0/.test(sql)) { const s = S(p[0]); s.sent_days++; s.skip_streak = 0; return { rows: [{ status: s.status }] }; }
-            if (/SELECT symbol FROM core_standing_orders WHERE user_id = \$1 AND status = 'active'/.test(sql))
-                return { rows: [...standing.filter(s => s.user_id === p[0] && s.status === 'active'), ...orders.filter(o => o.user_id === p[0] && o.side === 'buy' && o.day === p[1] && ['scheduled', 'new'].includes(o.status))].map(x => ({ symbol: x.symbol })) };
+            if (/SELECT symbol FROM core_standing_orders WHERE user_id = \$1 AND status IN \('active','ending'\)/.test(sql))
+                return { rows: [...standing.filter(s => s.user_id === p[0] && ['active', 'ending'].includes(s.status)), ...orders.filter(o => o.user_id === p[0] && o.side === 'buy' && o.day === p[1] && ['scheduled', 'new'].includes(o.status))].map(x => ({ symbol: x.symbol })) };
             if (/COALESCE\(SUM\(filled_qty\), 0\)::float AS qty/.test(sql)) return { rows: [{ qty: 0, avg: null }] };
             // ── core_manual_orders
             if (/INSERT INTO core_manual_orders[\s\S]*FROM core_standing_orders WHERE id = \$8 AND status = 'active'/.test(sql)) {
@@ -111,7 +115,7 @@ describe('multi-day Core orders — daily ticks', () => {
             if (/SET status = 'skipped'/.test(sql)) { const o = orders.find(x => x.id === p[0]); o.status = 'skipped'; o.detail = p[1]; return { rows: [] }; }
             if (/SET status = \$2, order_id = \$3/.test(sql)) { const o = orders.find(x => x.id === p[0]); Object.assign(o, { status: p[1], order_id: p[2], qty: p[5] }); return { rows: [] }; }
             if (/SELECT side, status FROM core_manual_orders WHERE user_id = \$1 AND symbol = \$2 AND et_date = \$3/.test(sql))
-                return { rows: orders.filter(o => o.user_id === p[0] && o.symbol === p[1] && o.day === p[2] && o.id !== p[3] && !(o.order_id == null && ['canceled', 'skipped', 'expired', 'failed'].includes(o.status))) };
+                return { rows: orders.filter(o => o.user_id === p[0] && o.symbol === p[1] && o.day === p[2] && o.id !== p[3] && o.tif !== 'gtc' && !(o.order_id == null && ['canceled', 'skipped', 'expired', 'failed'].includes(o.status))) };
             if (/held_cash_usd::float AS v/.test(sql)) return { rows: [{ v: 0 }] };
             return { rows: [] };
         });

@@ -221,7 +221,7 @@ async function sellIntraday(userId, symbol, { exitReason, scoreAtEntry }) {
     try {
         const openOrders = await brokerService.getOpenOrders(userId, symbol);
         for (const o of openOrders) {
-            if (o.side === 'sell') await brokerService.cancelOrder(userId, o.id).catch(() => {});
+            if (o.side === 'sell' && !require('../utils/coreOrderIds').isCoreOrder(o)) await brokerService.cancelOrder(userId, o.id).catch(() => {});
         }
         // Wait for the cancel to actually release the shares (was a fixed 1.5s — the 2026-11-23
         // EOD flatten of NVDA got 403 "insufficient qty" while the stop was still cancelling).

@@ -5,7 +5,7 @@ jest.mock('../src/services/enhancedAITradingBot', () => ({
     getUserRiskConfig: jest.fn(),
     _reservePositionSlot: jest.fn(),
 }));
-jest.mock('../src/services/brokerService', () => ({ getAccountInfo: jest.fn(), buyLimitExtendedHours: jest.fn() }));
+jest.mock('../src/services/brokerService', () => ({ getAccountInfo: jest.fn(), buyLimitExtendedHours: jest.fn(), getOpenOrders: jest.fn().mockResolvedValue([]) }));
 jest.mock('../src/services/holdingsDatabaseService', () => ({ getUserHoldings: jest.fn() }));
 jest.mock('../src/services/telegramAlertService', () => ({ sendMessage: jest.fn().mockResolvedValue() }));
 jest.mock('../src/services/marketRegimeService', () => ({ getMarketRegime: jest.fn() }));
@@ -52,6 +52,22 @@ describe('extended-hours entries respect max_open_positions', () => {
         bot._reservePositionSlot.mockResolvedValue({ ok: false, duplicate: false, count: 4 }); // a regular-hours cycle just filled the slot
         await scanExtendedHoursForUser(user);
         expect(bot._reservePositionSlot).toHaveBeenCalledWith('user-1', 'SNOW', 4);
+        expect(broker.buyLimitExtendedHours).not.toHaveBeenCalled();
+    });
+
+    test('cash promised to a resting buy (e.g. a Core order held at Alpaca) is not spent', async () => {
+        holdingsDb.getUserHoldings.mockResolvedValue(held(3));
+        broker.getAccountInfo.mockResolvedValue({ cashBalance: 1000 });
+        broker.getOpenOrders.mockResolvedValueOnce([{ side: 'buy', type: 'limit', qty: '3', filled_qty: '0', limit_price: '135', client_order_id: 'core-gtc-1-1' }]);
+        await scanExtendedHoursForUser(user);
+        // (1000 − 405) × 0.5 = 297.5 < $300 → no whole share
+        expect(broker.buyLimitExtendedHours).not.toHaveBeenCalled();
+    });
+
+    test('open orders unreadable → no entries this tick (fail closed)', async () => {
+        holdingsDb.getUserHoldings.mockResolvedValue(held(3));
+        broker.getOpenOrders.mockRejectedValueOnce(new Error('timeout'));
+        await scanExtendedHoursForUser(user);
         expect(broker.buyLimitExtendedHours).not.toHaveBeenCalled();
     });
 

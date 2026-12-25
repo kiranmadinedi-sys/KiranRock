@@ -43,6 +43,15 @@ describe('_reservePositionSlot — cross-cycle position cap', () => {
         expect(r).toEqual({ ok: false, duplicate: false, count: 6 });
     });
 
+    test('a Core order (e.g. whole shares held at Alpaca for weeks) does not use a swing slot', async () => {
+        brokerService.getOpenOrders.mockResolvedValue([
+            { side: 'buy', symbol: 'ANT', client_order_id: 'core-gtc-3-1' },
+            { side: 'buy', symbol: 'SPY', client_order_id: 'core-manual-12' },
+        ]);
+        const r = await bot._reservePositionSlot('u1', 'OKTA', 6);
+        expect(r).toEqual({ ok: true, count: 5 });
+    });
+
     test('the same symbol cannot be bought by two cycles at once', async () => {
         const [a, b] = await Promise.all([
             bot._reservePositionSlot('u1', 'PANW', 6),

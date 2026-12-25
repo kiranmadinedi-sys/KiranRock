@@ -92,6 +92,18 @@ describe('brokerService (alpaca) — records only what actually filled', () => {
         expect(result.filledAvgPrice).toBe(121.70);
     });
 
+    test('sellMarket: cancels other open orders on the symbol first, but never a Core order held at Alpaca (core-gtc-)', async () => {
+        mockOrderLifecycle({ getOrderResponses: [{ status: 'filled', filled_qty: '2', filled_avg_price: '150' }] });
+        const ax = require('axios');
+        ax.get.mockImplementation(async (url) => url.includes('/v2/orders?status=open')
+            ? { data: [{ id: 'stop-1', side: 'sell', type: 'stop', client_order_id: 'x1' }, { id: 'gtc-1', side: 'sell', type: 'limit', client_order_id: 'core-gtc-3-1' }] }
+            : { data: { qty: '10', qty_available: '10' } });
+        await brokerService.sellMarket('user-1', 'ANT', 2, { reason: 'test' });
+        const deleted = ax.delete.mock.calls.map(c => c[0]);
+        expect(deleted.some(u => u.endsWith('/v2/orders/stop-1'))).toBe(true);
+        expect(deleted.some(u => u.endsWith('/v2/orders/gtc-1'))).toBe(false);
+    });
+
     test('sellMarket: unfilled after the wait window — does NOT record a sale', async () => {
         mockOrderLifecycle({ getOrderResponses: [{ status: 'new', filled_qty: '0', filled_avg_price: null }] });
         const tradesDb = require('../src/services/tradingServiceDB');

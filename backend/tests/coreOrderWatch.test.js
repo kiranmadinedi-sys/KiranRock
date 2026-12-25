@@ -26,7 +26,7 @@ describe('Core manual order watch + cancel', () => {
             if (/AND COALESCE\(notified_status,''\) <> status`?/.test(sql) || /COALESCE\(notified_status,''\) <> status\s*$/m.test(sql))
                 return { rows: rows.filter(r => r.user_id === params[0] && (r.notified_status || '') !== r.status).map(r => ({ ...r, lim: r.lim })) };
             if (/SET notified_status = \$2 WHERE id = \$1/.test(sql)) { rows.find(x => x.id === params[0]).notified_status = params[1]; return { rows: [] }; }
-            if (/SELECT id, symbol, side, status, order_id FROM core_manual_orders WHERE id = \$1 AND user_id = \$2/.test(sql))
+            if (/SELECT id, symbol, side, status, order_id, tif, parent_id FROM core_manual_orders WHERE id = \$1 AND user_id = \$2/.test(sql))
                 return { rows: rows.filter(r => r.id === params[0] && r.user_id === params[1]) };
             return { rows: [] };
         });

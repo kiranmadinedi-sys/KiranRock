@@ -7,7 +7,7 @@ import { getApiBaseUrl } from '../config';
 interface CoreOrder {
     id: number; symbol: string; side: 'buy' | 'sell'; qty: number; limitPrice: number; keepCash: boolean;
     status: string; filledQty: number | null; filledPrice: number | null; createdAt: string; etDate: string; open: boolean;
-    runAt?: string | null; skipReason?: string | null; parentId?: number | null;
+    runAt?: string | null; skipReason?: string | null; parentId?: number | null; tif?: 'day' | 'gtc';
 }
 
 /** Multi-day order (2026-12-24): the app re-sends a day limit order each trading day until target or end date. */
@@ -15,9 +15,11 @@ interface Standing {
     id: number; symbol: string; side: 'buy' | 'sell'; limitPrice: number; keepCash: boolean; whenMode: string;
     startDay: string; endDay: string; status: string; endReason: string | null; sentDays: number; createdAt: string;
     filledQty: number; avgPrice: number | null;
+    mode?: 'pending' | 'gtc' | 'daily'; gtcQty?: number | null; gtcStatus?: string | null;
 }
 const STANDING: Record<string, { label: string; cls: string }> = {
     active: { label: 'Active', cls: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300' },
+    ending: { label: 'Canceling at Alpaca…', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' },
     done: { label: 'Target reached', cls: 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300' },
     expired: { label: 'Ended', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-200' },
     canceled: { label: 'Canceled', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-200' },
@@ -61,7 +63,9 @@ export default function CoreOrdersPanel({ refreshKey, onChanged }: { refreshKey:
     useEffect(() => { load(); const t = setInterval(load, 30000); return () => clearInterval(t); }, [refreshKey]);
 
     const cancel = async (o: CoreOrder) => {
-        if (!window.confirm(o.parentId
+        if (!window.confirm(o.tif === 'gtc'
+            ? `Cancel your multi-day ${o.side} of ${o.symbol} held at Alpaca (${o.qty} shares at ${money(o.limitPrice)})? Shares already ${o.side === 'buy' ? 'bought' : 'sold'} stay.`
+            : o.parentId
             ? `Skip today for your multi-day ${o.side} of ${o.symbol}? Only today's order is canceled; the multi-day order goes on from the next trading day. (To stop it completely, use Cancel in "Multi-day orders".)`
             : `Cancel your ${o.status === 'scheduled' ? 'scheduled ' : ''}${o.side} order for ${o.qty} ${o.symbol} at ${money(o.limitPrice)}?`)) return;
         setBusy(o.id);
@@ -92,7 +96,7 @@ export default function CoreOrdersPanel({ refreshKey, onChanged }: { refreshKey:
         <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-6">
             <h3 className="text-md font-semibold text-slate-900 dark:text-white mb-1">Core orders</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
-                Orders you placed with &quot;Sell down / Buy up to target&quot;. Scheduled orders wait in the app until their time, then go to the broker after a fresh check. Status updates live from the broker; you also get a Telegram message when an order is sent, fills, expires or is not sent. Day orders expire at the close. Multi-day orders send a fresh day order each trading day until the stock reaches its target or the end date.
+                Orders you placed with &quot;Sell down / Buy up to target&quot;. Scheduled orders wait in the app until their time, then go to the broker after a fresh check. Status updates live from the broker; you also get a Telegram message when an order is sent, fills, expires or is not sent. Day orders expire at the close. Multi-day orders of one whole share or more wait at Alpaca as one good-till-canceled order; smaller ones send a fresh day order each trading day until the stock reaches its target or the end date.
             </p>
             {!!standing.length && (
                 <div className="mb-5">
@@ -117,7 +121,11 @@ export default function CoreOrdersPanel({ refreshKey, onChanged }: { refreshKey:
                                             <td className="py-2">{money(s.limitPrice)}</td>
                                             <td className="py-2 whitespace-nowrap text-xs">
                                                 {dayFmt(s.startDay)} → {dayFmt(s.endDay)}
-                                                <div className="text-slate-500 dark:text-slate-400">daily at {sendTime(s.whenMode)} · sent {s.sentDays} day{s.sentDays === 1 ? '' : 's'}</div>
+                                                <div className="text-slate-500 dark:text-slate-400">{s.mode === 'gtc'
+                                                    ? `${s.gtcQty ?? '?'} whole shares held at Alpaca`
+                                                    : s.mode === 'pending'
+                                                        ? (s.status === 'active' ? `placed at Alpaca on ${dayFmt(s.startDay)}` : 'not placed')
+                                                        : `daily at ${sendTime(s.whenMode)} · sent ${s.sentDays} day${s.sentDays === 1 ? '' : 's'}`}</div>
                                             </td>
                                             <td className="py-2 whitespace-nowrap">{s.filledQty ? `${s.filledQty} @ ${money(s.avgPrice)}` : '—'}</td>
                                             <td className="py-2">
@@ -160,7 +168,8 @@ export default function CoreOrdersPanel({ refreshKey, onChanged }: { refreshKey:
                                         <td className="py-2 whitespace-nowrap">
                                             <span className={o.side === 'buy' ? 'text-green-600' : 'text-red-600'}>{o.side === 'buy' ? 'Buy' : 'Sell'}</span> {o.qty > 0 ? `${o.status === 'scheduled' ? '≈' : ''}${o.qty} ` : ''}{o.symbol}
                                             {o.side === 'sell' && o.keepCash ? <span className="text-xs text-slate-500"> · kept as cash</span> : null}
-                                            {o.parentId ? <span className="text-xs text-indigo-600 dark:text-indigo-300"> · multi-day</span> : null}
+                                            {o.tif === 'gtc' ? <span className="text-xs text-indigo-600 dark:text-indigo-300"> · multi-day, held at Alpaca</span>
+                                                : o.parentId ? <span className="text-xs text-indigo-600 dark:text-indigo-300"> · multi-day</span> : null}
                                         </td>
                                         <td className="py-2">{money(o.limitPrice)}</td>
                                         <td className="py-2 whitespace-nowrap">{o.filledQty ? `${o.filledQty} @ ${money(o.filledPrice)}` : '—'}</td>
@@ -177,7 +186,7 @@ export default function CoreOrdersPanel({ refreshKey, onChanged }: { refreshKey:
                                             {o.open && o.status !== 'submitting' && o.status !== 'pending_cancel' && (
                                                 <button onClick={() => cancel(o)} disabled={busy === o.id}
                                                     className="px-2 py-1 rounded-lg text-xs bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 disabled:opacity-40">
-                                                    {busy === o.id ? 'Cancelling…' : o.parentId ? 'Skip today' : 'Cancel'}
+                                                    {busy === o.id ? 'Cancelling…' : o.parentId && o.tif !== 'gtc' ? 'Skip today' : 'Cancel'}
                                                 </button>
                                             )}
                                         </td>

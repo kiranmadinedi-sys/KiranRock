@@ -326,7 +326,7 @@ async function sellCrypto(userId, symbol, { exitReason, scoreAtEntry }) {
     try {
         const openOrders = await brokerService.getOpenOrders(userId, symbol);
         for (const o of openOrders) {
-            if (o.side === 'sell') await brokerService.cancelOrder(userId, o.id).catch(() => {});
+            if (o.side === 'sell' && !require('../utils/coreOrderIds').isCoreOrder(o)) await brokerService.cancelOrder(userId, o.id).catch(() => {});
         }
         if (openOrders.some(o => o.side === 'sell')) await new Promise(r => setTimeout(r, 1500));
     } catch (cancelErr) {

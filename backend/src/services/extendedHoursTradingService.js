@@ -196,10 +196,15 @@ async function scanExtendedHoursForUser(user) {
     if (candidates.length === 0) return;
 
     const accountInfo = await brokerService.getAccountInfo(userId);
+    // Cash promised to resting buy orders (e.g. a Core order held at Alpaca) is not free (2026-12-25).
+    // If the open orders can't be read, no entries this tick (fail closed).
+    let promised;
+    try { promised = require('../utils/openOrderCash').openBuyNotionalOf(await brokerService.getOpenOrders(userId)); }
+    catch (ooErr) { logger.warn('[ExtHours] Could not read open orders — no entries this tick', { userId, err: ooErr.message }); return; }
     const positionSize = Math.max(0, Math.min(
         MAX_NOTIONAL_USD,
         riskConfig.maxOrderNotional || MAX_NOTIONAL_USD,
-        accountInfo.cashBalance * 0.5
+        Math.max(0, accountInfo.cashBalance - promised) * 0.5
     ));
 
     for (const opp of candidates) {

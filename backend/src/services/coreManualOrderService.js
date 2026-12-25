@@ -212,8 +212,7 @@ async function ensureTables() {
             detail      JSONB,
             credited_usd NUMERIC    NOT NULL DEFAULT 0,
             notified_status TEXT,
-            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            UNIQUE (user_id, symbol, et_date)
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS notified_status TEXT`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS run_at TIMESTAMPTZ`); // scheduled orders: when to send
@@ -239,6 +238,19 @@ async function ensureTables() {
     await query(`CREATE UNIQUE INDEX IF NOT EXISTS core_standing_one_active ON core_standing_orders (user_id, symbol) WHERE status = 'active'`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS parent_id INT`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ`); // when 'submitting' began (crash recovery)
+    // Whole-share orders held at Alpaca (2026-12-25): tif 'gtc' rows sit outside the one-order-per-stock-per-day rule.
+    await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS tif TEXT NOT NULL DEFAULT 'day'`);
+    await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS client_order_id TEXT`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS core_manual_one_day_order ON core_manual_orders (user_id, symbol, et_date) WHERE tif = 'day'`);
+    await query(`ALTER TABLE core_manual_orders DROP CONSTRAINT IF EXISTS core_manual_orders_user_id_symbol_et_date_key`);
+    // mode: 'pending' (decided on the start day) | 'gtc' (whole shares held at Alpaca) | 'daily' (less than one share:
+    // a day order each trading day). 'ending' = its held order is being canceled; it still owns the stock until then.
+    await query(`ALTER TABLE core_standing_orders ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'daily'`);
+    await query(`ALTER TABLE core_standing_orders ADD COLUMN IF NOT EXISTS gtc_seq INT NOT NULL DEFAULT 0`);
+    await query(`ALTER TABLE core_standing_orders ADD COLUMN IF NOT EXISTS pending_status TEXT`);
+    await query(`ALTER TABLE core_standing_orders ADD COLUMN IF NOT EXISTS cancel_fails INT NOT NULL DEFAULT 0`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS core_standing_one_open ON core_standing_orders (user_id, symbol) WHERE status IN ('active','ending')`);
+    await query(`DROP INDEX IF EXISTS core_standing_one_active`);
     // Rows from before the watcher existed: their placing message already went out — start from their current state.
     await query(`UPDATE core_manual_orders SET notified_status = status WHERE notified_status IS NULL AND status <> 'submitting'`);
     _ready = true;
@@ -285,7 +297,7 @@ async function syncKeepCash(userId) {
          WHERE user_id = $1 AND side = 'sell' AND keep_cash AND order_id IS NOT NULL
            AND (status NOT IN ('filled','canceled','expired','rejected','failed') OR credited_usd = 0
                 OR credited_usd < COALESCE(filled_qty * filled_price, 0) - 0.01)
-           AND created_at > NOW() - INTERVAL '5 days'`,
+           AND (created_at > NOW() - INTERVAL '5 days' OR tif = 'gtc')`,
         [String(userId)])).rows;
     if (!rows.length) return;
     const { base, headers } = await _ownBroker(userId);
@@ -335,14 +347,7 @@ async function _symbolEvents(userId, symbol) {
 async function openBuyNotional(userId) {
     const { base, headers } = await _ownBroker(userId);
     const list = (await axios.get(`${base}/v2/orders`, { headers, timeout: 15000, params: { status: 'open', limit: 500 } })).data || [];
-    let usd = 0;
-    for (const o of list) {
-        if (o.side !== 'buy') continue;
-        const left = Math.max(0, (parseFloat(o.qty) || 0) - (parseFloat(o.filled_qty) || 0));
-        const px = parseFloat(o.limit_price) || parseFloat(o.stop_price) || 0;
-        usd += o.notional && !o.qty ? Math.max(0, parseFloat(o.notional) - (parseFloat(o.filled_qty) || 0) * (parseFloat(o.filled_avg_price) || 0)) : left * px;
-    }
-    return +usd.toFixed(2);
+    return require('../utils/openOrderCash').openBuyNotionalOf(list);
 }
 
 /** Live numbers for one Core symbol of this user's own account. */
@@ -399,12 +404,14 @@ async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date
         : checkLimit(limit, ctx.quote, side, multiDay ? { passiveMax: PASSIVE_MAX_MULTIDAY } : {});
     if (limitErr) return { ...base, ok: false, code: ctx.quote > 0 ? 'LIMIT_FAR' : 'NO_DATA', reason: limitErr };
     // An active multi-day order owns this stock until it ends (its own daily child passes parentId).
-    const standing = await query(`SELECT id, side, end_day::text AS "endDay" FROM core_standing_orders WHERE user_id = $1 AND symbol = $2 AND status = 'active'`, [String(userId), symbol]);
+    const standing = await query(`SELECT id, side, status, end_day::text AS "endDay" FROM core_standing_orders WHERE user_id = $1 AND symbol = $2 AND status IN ('active','ending')`, [String(userId), symbol]);
     if (standing.rows.length && standing.rows[0].id !== parentId) {
-        return { ...base, ok: false, code: 'STANDING_ACTIVE', reason: `You have an active multi-day ${standing.rows[0].side} order for ${symbol} (until ${standing.rows[0].endDay}). Cancel it in Core orders first.` };
+        return { ...base, ok: false, code: 'STANDING_ACTIVE', reason: standing.rows[0].status === 'ending'
+            ? `Your multi-day ${standing.rows[0].side} order for ${symbol} is being canceled at Alpaca — try again in a few minutes.`
+            : `You have an active multi-day ${standing.rows[0].side} order for ${symbol} (until ${standing.rows[0].endDay}). Cancel it in Core orders first.` };
     }
     // One order per stock per trading day — the day the order runs in (tonight's order counts for the next session).
-    const done = await query(`SELECT side, status FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3 AND ($4::int IS NULL OR id <> $4::int)
+    const done = await query(`SELECT side, status FROM core_manual_orders WHERE user_id = $1 AND symbol = $2 AND et_date = $3 AND ($4::int IS NULL OR id <> $4::int) AND tif = 'day'
                                  AND NOT (order_id IS NULL AND status IN ('canceled','skipped','expired','failed'))`,
         [String(userId), symbol, session.day, excludeId]);
     if (done.rows.length) return { ...base, ok: false, code: 'DAY_TAKEN', reason: `There is already a Core ${done.rows[0].side} for ${symbol} on ${session.day} (${done.rows[0].status}). One manual order per stock per day.` };
@@ -605,14 +612,14 @@ const _tell = (uid, msg) => require('./telegramAlertService').sendMessage(uid, m
  * (client_order_id core-manual-<id>). Found: record it so it is tracked (and the watch reports it). Not found: failed.
  */
 async function _recoverSubmitting(now = new Date()) {
-    const stuck = (await query(`SELECT id, user_id, symbol, side, parent_id FROM core_manual_orders
+    const stuck = (await query(`SELECT id, user_id, symbol, side, parent_id, client_order_id FROM core_manual_orders
         WHERE status = 'submitting' AND COALESCE(claimed_at, created_at) < $1`, [new Date(now.getTime() - 3 * 60000).toISOString()])).rows;
     for (const r of stuck) {
         try {
             const { base, headers } = await _ownBroker(r.user_id);
             let o = null;
             try {
-                o = (await axios.get(`${base}/v2/orders:by_client_order_id`, { headers, timeout: 15000, params: { client_order_id: `core-manual-${r.id}` } })).data;
+                o = (await axios.get(`${base}/v2/orders:by_client_order_id`, { headers, timeout: 15000, params: { client_order_id: r.client_order_id || `core-manual-${r.id}` } })).data;
             } catch (err) { if (err.response?.status !== 404) throw err; }
             if (o && o.id) {
                 await query(`UPDATE core_manual_orders SET status = $2, order_id = $3, filled_qty = $4, filled_price = $5, notified_status = 'recovered' WHERE id = $1`,
@@ -727,11 +734,253 @@ async function _standingFilled(id) {
 }
 const _filledTxt = f => (f.qty > 0 ? `${f.qty} filled in total @ avg $${Number(f.avg).toFixed(2)}` : 'nothing filled');
 
+/**
+ * End a multi-day order. A daily-mode one ends at once. One with a whole-share order held at Alpaca first goes to
+ * 'ending' (still owns the stock: Core's daily buy and other orders stay off it), its held order is canceled, and it
+ * is marked ended only once Alpaca confirms (design v2, cold review R4).
+ */
 async function _endStanding(id, status, reason) {
-    const r = (await query(`UPDATE core_standing_orders SET status = $2, end_reason = $3, ended_at = NOW() WHERE id = $1 AND status = 'active'
-                            RETURNING id, user_id, symbol, side, limit_price::float AS lim`, [id, status, reason])).rows[0];
-    if (r) logger.info('[CoreManual] Multi-day order ended', { id, userId: r.user_id, symbol: r.symbol, status, reason });
-    return r || null;
+    const r = (await query(`UPDATE core_standing_orders SET status = CASE WHEN mode = 'gtc' THEN 'ending' ELSE $2 END, pending_status = $2,
+                                   end_reason = $3, ended_at = CASE WHEN mode = 'gtc' THEN NULL ELSE NOW() END
+                            WHERE id = $1 AND status = 'active'
+                            RETURNING id, user_id, symbol, side, limit_price::float AS lim, mode`, [id, status, reason])).rows[0];
+    if (!r) return null;
+    logger.info('[CoreManual] Multi-day order ended', { id, userId: r.user_id, symbol: r.symbol, status, reason, mode: r.mode });
+    if (r.mode === 'gtc') await _settleEnding(r.id).catch(err => logger.warn('[CoreManual] Held-order cancel failed — retried next tick', { id, error: err.message }));
+    return r;
+}
+
+// ── Whole shares held at Alpaca (GTC), 2026-12-25 — docs/DESIGN_CORE_GTC_WHOLE_SHARES_2026-12.md ──────────────
+const BROKER_FINAL = new Set(['filled', 'canceled', 'expired', 'rejected']);
+
+/** Whole shares still needed to reach the target (buy) or to come down to it (sell). Cash is NOT a cap here (R2). */
+function wholeSharesNeeded(side, { equity, targetPct, value, qty }, lim) {
+    if (!(targetPct > 0) || !(equity > 0) || !(lim > 0)) return 0;
+    const targetUsd = equity * targetPct / 100;
+    if (side === 'buy') {
+        const gap = targetUsd - value;
+        return gap < MIN_ORDER_USD ? 0 : Math.floor(gap / lim + 1e-9);
+    }
+    const excess = value - targetUsd;
+    if (excess < MIN_ORDER_USD) return 0;
+    const perShare = qty > 0 ? Math.max(lim, value / qty) : lim;
+    return Math.min(Math.floor(excess / perShare + 1e-9), Math.floor(qty + 1e-9));
+}
+
+/** Cancel a held order and wait for Alpaca's final state (real filled qty). 404 is never taken as canceled (R5). */
+async function _cancelAndConfirm(userId, row) {
+    const { base, headers } = await _ownBroker(userId);
+    try { await axios.delete(`${base}/v2/orders/${row.order_id}`, { headers, timeout: 15000 }); }
+    catch (err) { if (![404, 422].includes(err.response?.status)) throw err; } // 422: already final / being canceled
+    for (let i = 0; i < 5; i++) {
+        let o = null;
+        try { o = (await axios.get(`${base}/v2/orders:by_client_order_id`, { headers, timeout: 15000, params: { client_order_id: row.client_order_id } })).data; }
+        catch (err) { if (err.response?.status !== 404) throw err; }
+        if (o && BROKER_FINAL.has(o.status)) {
+            await query(`UPDATE core_manual_orders SET status = $2, filled_qty = $3, filled_price = $4 WHERE id = $1`,
+                [row.id, o.status, parseFloat(o.filled_qty) || 0, parseFloat(o.filled_avg_price) || null]);
+            return o;
+        }
+        await new Promise(r => setTimeout(r, _cancelAndConfirm.waitMs));
+    }
+    return null;
+}
+_cancelAndConfirm.waitMs = 1000;
+
+/** Finish an 'ending' multi-day order: cancel its held order(s) at Alpaca, then mark it ended. Retried every tick. */
+async function _settleEnding(id) {
+    const s = (await query(`SELECT id, user_id, symbol, side, pending_status, cancel_fails FROM core_standing_orders WHERE id = $1 AND status = 'ending'`, [id])).rows[0];
+    if (!s) return true;
+    const open = (await query(`SELECT id, order_id, client_order_id, status FROM core_manual_orders
+                               WHERE parent_id = $1 AND tif = 'gtc' AND status NOT IN ('filled','canceled','expired','rejected','failed')`, [id])).rows;
+    let allFinal = true;
+    for (const r of open) {
+        if (r.status === 'submitting' || !r.order_id) { allFinal = false; continue; } // being placed — settled after that
+        await query(`UPDATE core_manual_orders SET detail = COALESCE(detail, '{}'::jsonb) || '{"ourCancel": true}'::jsonb WHERE id = $1`, [r.id]);
+        const fin = await _cancelAndConfirm(s.user_id, r).catch(err => { logger.warn('[CoreManual] Held-order cancel failed', { id, error: err.message }); return null; });
+        if (!fin) allFinal = false;
+    }
+    if (!allFinal) {
+        const k = (await query(`UPDATE core_standing_orders SET cancel_fails = cancel_fails + 1 WHERE id = $1 RETURNING cancel_fails`, [id])).rows[0];
+        if (k && k.cancel_fails === 3) {
+            _tell(s.user_id, `⚠️ *Core* — could not cancel your multi-day ${s.side} order for ${s.symbol} held at Alpaca (3 tries). The app keeps trying every 5 minutes; you can also cancel it in Alpaca. Core leaves ${s.symbol} alone until it is gone.`);
+        }
+        return false;
+    }
+    await query(`UPDATE core_standing_orders SET status = COALESCE(pending_status, 'canceled'), ended_at = NOW() WHERE id = $1 AND status = 'ending'`, [id]);
+    logger.info('[CoreManual] Multi-day order ended — held order confirmed closed at Alpaca', { id, userId: s.user_id, symbol: s.symbol, status: s.pending_status });
+    return true;
+}
+
+/** Any multi-day order of this user with an order held at Alpaca (or being canceled). Key changes are refused then. */
+async function hasOpenGtc(userId) {
+    await ensureTables();
+    const r = await query(`SELECT 1 FROM core_standing_orders WHERE user_id = $1 AND (status = 'ending' OR (status = 'active' AND mode = 'gtc')) LIMIT 1`, [String(userId)]);
+    return r.rows.length > 0;
+}
+
+/**
+ * Place the whole-share order at Alpaca (first time on the start day, or again after a shrink / failed send).
+ * capQty: never more than this (a shrink never grows). Less than one whole share: a pending order switches to daily
+ * mode (fraction sent each day); a GTC one is done.
+ */
+async function _gtcPlace(s, now, capQty = null) {
+    const g = await require('./tradingControlService').getGlobalTradingControl();
+    if (!g.globalTradingEnabled) return 'wait'; // kill switch: place nothing, try later
+    let p;
+    try {
+        p = await preview(s.user_id, { symbol: s.symbol, side: s.side, limitPrice: s.lim }, now, { multiDay: true, parentId: s.id, quick: true });
+    } catch (err) {
+        p = { ok: false, code: ['NOT_IN_CORE', 'NO_OWN_KEYS'].includes(err.code) ? 'STOP' : 'NO_DATA', reason: err.message };
+    }
+    if (!p.ok) {
+        if (p.code === 'DAY_TAKEN' || p.code === 'NO_DATA') return 'wait'; // a one-day order on it today (R3) / data — later
+        if (s.mode === 'pending' && p.code === 'NO_CASH') {
+            await query(`UPDATE core_standing_orders SET mode = 'daily' WHERE id = $1 AND status = 'active'`, [s.id]);
+            return 'daily';
+        }
+        if (s.mode === 'gtc' && p.code === 'NO_CASH') p = { ...p, code: 'STOP', reason: 'not enough free cash to place the rest at Alpaca' };
+        await _parentOutcome({ id: s.id, endDay: s.endDay }, s, p);
+        return 'ended';
+    }
+    let W = Math.floor(p.qty + 1e-9);
+    if (capQty != null) W = Math.min(W, capQty);
+    if (W < 1) {
+        if (s.mode === 'pending') {
+            await query(`UPDATE core_standing_orders SET mode = 'daily' WHERE id = $1 AND status = 'active'`, [s.id]);
+            return 'daily';
+        }
+        const ended = await _endStanding(s.id, 'done', 'less than one whole share left');
+        if (ended) _tell(s.user_id, `🏛️ *Core* — multi-day ${s.side} for ${s.symbol} is complete: less than one whole share left (${_filledTxt(await _standingFilled(s.id))}).`);
+        return 'ended';
+    }
+    const seq = (await query(`UPDATE core_standing_orders SET gtc_seq = gtc_seq + 1, mode = 'gtc' WHERE id = $1 AND status = 'active' RETURNING gtc_seq`, [s.id])).rows[0]?.gtc_seq;
+    if (!seq) return 'gone';
+    const cid = `core-gtc-${s.id}-${seq}`;
+    const row = (await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, notified_status, parent_id, tif, client_order_id, claimed_at, detail)
+                              VALUES ($1, $2, $3::date, $4, $5, $6, $7, 'submitting', 'submitting', $8, 'gtc', $9, NOW(), $10) RETURNING id`,
+        [String(s.user_id), s.symbol, etDate(now), s.side, W, s.lim, !!s.keep_cash && s.side === 'sell', s.id, cid,
+         JSON.stringify({ standing: s.id, seq, plannedQty: p.qty })])).rows[0];
+    const { base, headers } = await _ownBroker(s.user_id);
+    let o = null, sendErr = null;
+    try {
+        o = (await axios.post(`${base}/v2/orders`, { symbol: s.symbol, qty: String(W), side: s.side, type: 'limit',
+            limit_price: String(s.lim), time_in_force: 'gtc', client_order_id: cid }, { headers, timeout: 15000 })).data;
+    } catch (err) {
+        sendErr = err.response?.data?.message || err.message;
+        try { o = (await axios.get(`${base}/v2/orders:by_client_order_id`, { headers, timeout: 15000, params: { client_order_id: cid } })).data; }
+        catch (_) { o = null; }
+    }
+    if (!o || !o.id) {
+        await query(`UPDATE core_manual_orders SET status = 'failed', notified_status = 'failed', detail = detail || $2 WHERE id = $1`, [row.id, JSON.stringify({ error: sendErr })]);
+        logger.warn('[CoreManual] Held order not placed', { userId: s.user_id, symbol: s.symbol, error: sendErr });
+        const k = (await query(`UPDATE core_standing_orders SET skip_streak = skip_streak + 1 WHERE id = $1 RETURNING skip_streak`, [s.id])).rows[0];
+        if (k && k.skip_streak >= 3) {
+            const ended = await _endStanding(s.id, 'stopped', `Alpaca refused the order 3 times: ${sendErr}`);
+            if (ended) _tell(s.user_id, `🏛️ *Core* — multi-day ${s.side} for ${s.symbol} stopped: Alpaca refused the order 3 times (${sendErr}). Nothing is held at Alpaca.`);
+        } else if (k && k.skip_streak === 1) {
+            _tell(s.user_id, `🏛️ *Core* — multi-day ${s.side} for ${s.symbol}: Alpaca did not take the order (${sendErr}). The app tries again in 5 minutes.`);
+        }
+        return 'failed';
+    }
+    await query(`UPDATE core_manual_orders SET status = $2, order_id = $3, filled_qty = $4, filled_price = $5, notified_status = $2 WHERE id = $1`,
+        [row.id, o.status, o.id, parseFloat(o.filled_qty) || 0, parseFloat(o.filled_avg_price) || null]);
+    await query(`UPDATE core_standing_orders SET skip_streak = 0, sent_days = sent_days + 1 WHERE id = $1`, [s.id]);
+    logger.info('[CoreManual] Whole-share order placed at Alpaca (GTC)', { userId: s.user_id, id: s.id, symbol: s.symbol, side: s.side, qty: W, limit: s.lim, orderId: o.id });
+    const frac = +(p.qty - W).toFixed(4);
+    _tell(s.user_id, `🏛️ *Core* — multi-day ${s.side}: ${W} ${s.symbol} shares now held at Alpaca at limit $${s.lim.toFixed(2)} until ${s.endDay} (good till canceled; fills in regular hours only).${capQty == null && frac > 0 ? ` The fraction (≈${frac} share) is left for Core's daily top-up.` : ''}`);
+    // Canceled while this was being placed: take it back at once.
+    const st = (await query(`SELECT status FROM core_standing_orders WHERE id = $1`, [s.id])).rows[0]?.status;
+    if (st === 'ending') await _settleEnding(s.id).catch(() => {});
+    return 'placed';
+}
+
+/** One multi-day order in 'pending' or 'gtc' mode, each tick. */
+async function _gtcStep(s, now) {
+    const today = etDate(now);
+    const ctl = await require('./tradingControlService').getUserTradingControls(s.user_id).catch(() => null);
+    if (ctl?.emergencyStopEnabled) {
+        // Emergency stop: nothing of this user's may rest at the broker (R5).
+        if (s.mode === 'gtc') {
+            const ended = await _endStanding(s.id, 'stopped', 'emergency stop is on');
+            if (ended) _tell(s.user_id, `🏛️ *Core* — emergency stop is on: your multi-day ${s.side} for ${s.symbol} held at Alpaca is canceled (${_filledTxt(await _standingFilled(s.id))}).`);
+        }
+        return 'estop';
+    }
+    if (s.mode === 'pending') {
+        // First placement on the start day at its time; 'open' = as soon as the day starts (Alpaca holds it for the open).
+        if (today === s.startDay && s.when_mode !== 'open' && _etMinutes(now) < standingRunMin(s.when_mode, today)) return 'wait';
+        return _gtcPlace(s, now);
+    }
+    const last = (await query(`SELECT id, qty::float AS qty, status, order_id, client_order_id, filled_qty::float AS fq, detail
+                               FROM core_manual_orders WHERE parent_id = $1 AND tif = 'gtc' ORDER BY id DESC LIMIT 1`, [s.id])).rows[0] || null;
+    if (!last) return _gtcPlace(s, now);
+    if (last.status === 'submitting') return 'wait'; // _recoverSubmitting settles it
+    if (FINAL.has(last.status)) {
+        const d = last.detail || {};
+        if (d.replaced) return _gtcPlace(s, now, d.carryQty ?? 0);
+        if (last.status === 'failed') return _gtcPlace(s, now);
+        const f = await _standingFilled(s.id);
+        if (last.status === 'filled') {
+            const ended = await _endStanding(s.id, 'done', 'all whole shares filled');
+            if (ended) _tell(s.user_id, `🏛️ *Core* — multi-day ${s.side} for ${s.symbol} is complete: all whole shares filled (${_filledTxt(f)}).`);
+        } else {
+            const ended = await _endStanding(s.id, 'stopped', `Alpaca ${last.status} the order held there`);
+            if (ended) _tell(s.user_id, `🏛️ *Core* — multi-day ${s.side} for ${s.symbol} stopped: Alpaca ${last.status} the order held there (for example after a stock split). ${_filledTxt(f)}. Start a new one if you still want it.`);
+        }
+        return 'ended';
+    }
+    // Held and open: the shrink-only safety check, from 9:00 AM ET (before the open) to the close of a trading day.
+    if (!_isTradingDay(today) || _etMinutes(now) < 9 * 60 || _etMinutes(now) >= _closeMin(today)) return 'held';
+    const { base, headers } = await _ownBroker(s.user_id);
+    const o = (await axios.get(`${base}/v2/orders/${last.order_id}`, { headers, timeout: 15000 })).data; // live, not the cached row (R8)
+    const fq = parseFloat(o.filled_qty) || 0;
+    await query(`UPDATE core_manual_orders SET status = $2, filled_qty = $3, filled_price = $4 WHERE id = $1`, [last.id, o.status, fq, parseFloat(o.filled_avg_price) || null]);
+    if (BROKER_FINAL.has(o.status)) return 'held'; // next tick ends / reports it
+    const remaining = Math.max(0, (parseFloat(o.qty) || last.qty) - fq);
+    let ctx;
+    try { ctx = await _context(s.user_id, s.symbol); } catch (err) { return 'held'; } // removed from Core: onCoreTargetsChanged ends it
+    const need = wholeSharesNeeded(s.side, { equity: ctx.equity, targetPct: ctx.row.targetPct, value: ctx.value, qty: ctx.qty }, s.lim);
+    if (need >= remaining) return 'held';
+    // Shrink: cancel, confirm the real fills, then the next tick places the smaller rest (never a PATCH — R7).
+    await query(`UPDATE core_manual_orders SET detail = COALESCE(detail, '{}'::jsonb) || $2 WHERE id = $1`, [last.id, JSON.stringify({ replaced: true, carryQty: need })]);
+    const fin = await _cancelAndConfirm(s.user_id, last).catch(() => null);
+    logger.info('[CoreManual] Held order reduced (target moved)', { userId: s.user_id, symbol: s.symbol, from: remaining, to: need, canceled: !!fin });
+    if (fin) _tell(s.user_id, `🏛️ *Core* — multi-day ${s.side} for ${s.symbol}: your target or account changed, so the order held at Alpaca goes from ${remaining} to ${need} shares${need ? '' : ' (none needed now — it ends)'}.`);
+    return 'shrunk';
+}
+
+/** Cancel open core-gtc- orders at Alpaca that no active multi-day order owns (crash leftovers). */
+async function _sweepOrphanGtc() {
+    const { isCoreGtcOrder } = require('../utils/coreOrderIds');
+    const users = (await query(`SELECT DISTINCT user_id FROM core_manual_orders WHERE tif = 'gtc' AND created_at > NOW() - INTERVAL '100 days'`)).rows;
+    for (const { user_id: uid } of users) {
+        try {
+            const { base, headers } = await _ownBroker(uid);
+            const list = (await axios.get(`${base}/v2/orders`, { headers, timeout: 15000, params: { status: 'open', limit: 500 } })).data || [];
+            for (const o of list.filter(isCoreGtcOrder)) {
+                const own = (await query(`SELECT m.id FROM core_manual_orders m JOIN core_standing_orders s ON s.id = m.parent_id
+                                           WHERE m.user_id = $1 AND m.client_order_id = $2 AND s.status IN ('active','ending')
+                                             AND m.status NOT IN ('filled','canceled','expired','rejected','failed')`, [String(uid), o.client_order_id])).rows[0];
+                if (own) continue;
+                await axios.delete(`${base}/v2/orders/${o.id}`, { headers, timeout: 15000 }).catch(() => {});
+                logger.warn('[CoreManual] Canceled a leftover Core order held at Alpaca', { userId: uid, symbol: o.symbol, orderId: o.id, clientOrderId: o.client_order_id });
+                _tell(uid, `🏛️ *Core* — canceled a leftover multi-day order held at Alpaca: ${o.side} ${o.qty} ${o.symbol} at $${Number(o.limit_price).toFixed(2)}.`);
+            }
+        } catch (err) { logger.debug('[CoreManual] Leftover-order sweep skipped', { userId: uid, error: err.message }); }
+    }
+}
+
+async function _runGtcOrders(now) {
+    const today = etDate(now);
+    const rows = (await query(`SELECT id, user_id, symbol, side, limit_price::float AS lim, keep_cash, when_mode, start_day::text AS "startDay",
+                                      end_day::text AS "endDay", mode, skip_streak
+                               FROM core_standing_orders WHERE status = 'active' AND mode IN ('pending','gtc')
+                                 AND start_day <= $1::date AND end_day >= $1::date`, [today])).rows;
+    for (const s of rows) {
+        try { await _gtcStep(s, now); } catch (err) { logger.warn('[CoreManual] Held-order step failed', { id: s.id, symbol: s.symbol, error: err.message }); }
+    }
+    await _sweepOrphanGtc().catch(err => logger.warn('[CoreManual] Leftover-order sweep failed', { error: err.message }));
 }
 
 /** What one day's skipped check means for its multi-day order (see design rule 3). */
@@ -772,9 +1021,14 @@ async function runStandingTick(now = new Date()) {
             _tell(ended.user_id, `🏛️ *Core* — multi-day ${ended.side} for ${ended.symbol} (limit $${ended.lim.toFixed(2)}) reached its end date: ${_filledTxt(f)}.`);
         }
     }
+    // Being ended with an order held at Alpaca: cancel it there, then mark ended (retried each tick).
+    for (const e of (await query(`SELECT id FROM core_standing_orders WHERE status = 'ending'`)).rows) {
+        await _settleEnding(e.id).catch(err => logger.warn('[CoreManual] Held-order cancel failed', { id: e.id, error: err.message }));
+    }
+    await _runGtcOrders(now).catch(err => logger.warn('[CoreManual] Held-order tick failed', { error: err.message }));
     if (!_isTradingDay(today) || _etMinutes(now) > _closeMin(today) - LAST_SEND_BEFORE_CLOSE_MIN) return { ended: ending.length, created: 0 };
     const active = (await query(`SELECT id, user_id, symbol, side, limit_price::float AS lim, keep_cash, when_mode FROM core_standing_orders
-                                 WHERE status = 'active' AND start_day <= $1::date AND end_day >= $1::date`, [today])).rows;
+                                 WHERE status = 'active' AND mode = 'daily' AND start_day <= $1::date AND end_day >= $1::date`, [today])).rows;
     let created = 0;
     for (const s of active) {
         let runAt = _etAt(today, standingRunMin(s.when_mode, today));
@@ -786,7 +1040,7 @@ async function runStandingTick(now = new Date()) {
         const ins = await query(`INSERT INTO core_manual_orders (user_id, symbol, et_date, side, qty, limit_price, keep_cash, status, notified_status, run_at, parent_id, detail)
                                  SELECT $1, $2, $3::date, $4, 0, $5, $6, 'scheduled', 'scheduled', $7, $8, $9
                                  FROM core_standing_orders WHERE id = $8 AND status = 'active'
-                                 ON CONFLICT (user_id, symbol, et_date) DO NOTHING RETURNING id`,
+                                 ON CONFLICT (user_id, symbol, et_date) WHERE tif = 'day' DO NOTHING RETURNING id`,
             [s.user_id, s.symbol, today, s.side, s.lim, s.keep_cash, runAt.toISOString(), s.id, JSON.stringify({ standing: s.id })]);
         if (ins.rows.length) created++;
     }
@@ -829,8 +1083,8 @@ async function createStanding(userId, { symbol, side, limitPrice, keepCash = fal
     const whenMode = when === 'now' ? 'open' : when;
     let s;
     try {
-        s = (await query(`INSERT INTO core_standing_orders (user_id, symbol, side, limit_price, keep_cash, when_mode, start_day, end_day)
-                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+        s = (await query(`INSERT INTO core_standing_orders (user_id, symbol, side, limit_price, keep_cash, when_mode, start_day, end_day, mode)
+                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending') RETURNING id`,
             [String(userId), symbol, side, p.limitPrice, !!keepCash && side === 'sell', whenMode, startDay, e.endDay])).rows[0];
     } catch (err) {
         if (err.code === '23505') fail(`There is already an active multi-day order for ${symbol}. Cancel it first.`, 409);
@@ -838,7 +1092,15 @@ async function createStanding(userId, { symbol, side, limitPrice, keepCash = fal
     }
     logger.info('[CoreManual] Multi-day order created', { userId, id: s.id, symbol, side, limit: p.limitPrice, startDay, endDay: e.endDay, whenMode });
     const timeTxt = /^\d/.test(whenMode) ? `${_fmtMin(standingRunMin(whenMode, startDay))} ET` : 'the open (9:35 AM ET)';
-    _tell(userId, `🏛️ *Core* — multi-day ${side} started: ${symbol} ${side === 'buy' ? 'up' : 'down'} to target at limit $${p.limitPrice.toFixed(2)}, sent each trading day at ${timeTxt} from ${startDay} until ${e.endDay}. You get a message on fills and when it ends.`);
+    // Whole shares → one order held at Alpaca; less than one share → a day order each trading day. Decided again with
+    // live numbers on the start day; this is what today's numbers say.
+    const wholeNow = p.ok ? Math.floor(p.qty + 1e-9) : 0;
+    const howTxt = p.code === 'DAY_TAKEN'
+        ? `from ${startDay} until ${e.endDay} (whole shares are held at Alpaca; less than one share is sent each trading day at ${timeTxt})`
+        : wholeNow >= 1
+        ? `${wholeNow} whole shares held at Alpaca (good till canceled, regular hours) from ${startDay} until ${e.endDay}${p.qty - wholeNow > 0.00005 ? `; the fraction (≈${+(p.qty - wholeNow).toFixed(4)} share) is left for Core's daily top-up` : ''}`
+        : `sent each trading day at ${timeTxt} from ${startDay} until ${e.endDay}`;
+    _tell(userId, `🏛️ *Core* — multi-day ${side} started: ${symbol} ${side === 'buy' ? 'up' : 'down'} to target at limit $${p.limitPrice.toFixed(2)}, ${howTxt}. You get a message on fills and when it ends.`);
     let first = null;
     if (when === 'now' && startDay === etDate(now)) {
         // Today's row right away instead of waiting for the next tick.
@@ -848,7 +1110,7 @@ async function createStanding(userId, { symbol, side, limitPrice, keepCash = fal
         if (r) first = await _sendRow(r, now);
     }
     return { ok: true, standing: true, id: s.id, symbol, side, limitPrice: p.limitPrice, startDay, endDay: e.endDay, firstDay: first,
-        message: `Multi-day ${side} for ${symbol} at limit $${p.limitPrice.toFixed(2)}: sent each trading day at ${timeTxt}, ${startDay} → ${e.endDay}, until ${symbol} reaches its target.${note ? ' ' + note : ''}${first === 'sent' ? ' Today\'s order was sent.' : ''}` };
+        message: `Multi-day ${side} for ${symbol} at limit $${p.limitPrice.toFixed(2)}: ${howTxt}, until ${symbol} reaches its target.${note ? ' ' + note : ''}${first === 'sent' ? ' Today\'s order was sent.' : ''}` };
 }
 
 /** Cancel one of this user's multi-day orders, and today's part of it (in the app, or at the broker if resting). */
@@ -858,11 +1120,13 @@ async function cancelStanding(userId, id) {
     if (!own) { const e = new Error('Order not found.'); e.status = 404; throw e; }
     const ended = await _endStanding(own.id, 'canceled', 'canceled by you');
     if (!ended) { const e = new Error('This multi-day order has already ended.'); e.status = 400; throw e; }
-    const kids = (await query(`SELECT id, status FROM core_manual_orders WHERE parent_id = $1 AND status NOT IN ('filled','canceled','expired','rejected','failed','skipped','done_for_day')`, [own.id])).rows;
+    const kids = (await query(`SELECT id, status FROM core_manual_orders WHERE parent_id = $1 AND tif = 'day' AND status NOT IN ('filled','canceled','expired','rejected','failed','skipped','done_for_day')`, [own.id])).rows;
     let note = '';
     for (const k of kids) {
         try { await cancelOrder(userId, k.id); } catch (err) { note = ` Today's order: ${err.message}`; }
     }
+    const st = (await query(`SELECT status FROM core_standing_orders WHERE id = $1`, [own.id])).rows[0]?.status;
+    if (st === 'ending') note += ' The order held at Alpaca is being canceled — the app keeps trying until Alpaca confirms.';
     return { ok: true, message: `Multi-day order for ${ended.symbol} canceled.${note}`, orders: await listOrders(userId), standing: await listStanding(userId) };
 }
 
@@ -871,10 +1135,12 @@ async function listStanding(userId) {
     await ensureTables();
     const rows = (await query(`SELECT s.id, s.symbol, s.side, s.limit_price::float AS "limitPrice", s.keep_cash AS "keepCash", s.when_mode AS "whenMode",
                                       s.start_day::text AS "startDay", s.end_day::text AS "endDay", s.status, s.end_reason AS "endReason",
-                                      s.sent_days AS "sentDays", s.created_at AS "createdAt",
+                                      s.sent_days AS "sentDays", s.created_at AS "createdAt", s.mode,
+                                      (SELECT qty FROM core_manual_orders c WHERE c.parent_id = s.id AND c.tif = 'gtc' ORDER BY c.id DESC LIMIT 1)::float AS "gtcQty",
+                                      (SELECT status FROM core_manual_orders c WHERE c.parent_id = s.id AND c.tif = 'gtc' ORDER BY c.id DESC LIMIT 1) AS "gtcStatus",
                                       COALESCE((SELECT SUM(filled_qty) FROM core_manual_orders c WHERE c.parent_id = s.id), 0)::float AS "filledQty",
                                       (SELECT SUM(filled_qty * filled_price) / NULLIF(SUM(filled_qty), 0) FROM core_manual_orders c WHERE c.parent_id = s.id)::float AS "avgPrice"
-                               FROM core_standing_orders s WHERE s.user_id = $1 ORDER BY (s.status = 'active') DESC, s.created_at DESC LIMIT 30`, [String(userId)])).rows;
+                               FROM core_standing_orders s WHERE s.user_id = $1 ORDER BY (s.status IN ('active','ending')) DESC, s.created_at DESC LIMIT 30`, [String(userId)])).rows;
     return rows.map(r => ({ ...r, filledQty: round4(r.filledQty || 0) }));
 }
 
@@ -885,7 +1151,7 @@ async function listStanding(userId) {
  */
 async function coreSkipSymbols(userId, now = new Date()) {
     await ensureTables();
-    const r = await query(`SELECT symbol FROM core_standing_orders WHERE user_id = $1 AND status = 'active'
+    const r = await query(`SELECT symbol FROM core_standing_orders WHERE user_id = $1 AND status IN ('active','ending')
                            UNION
                            SELECT symbol FROM core_manual_orders WHERE user_id = $1 AND side = 'buy' AND et_date = $2::date
                              AND status IN ('scheduled','submitting','new','accepted','pending_new','partially_filled','held')`,
@@ -910,7 +1176,7 @@ async function onCoreTargetsChanged(userId, holdings) {
     for (const a of active.filter(x => !keep.has(x.symbol))) {
         const ended = await _endStanding(a.id, 'stopped', `${a.symbol} was removed from Core or set to 0%`);
         if (!ended) continue;
-        const kids = (await query(`SELECT id FROM core_manual_orders WHERE parent_id = $1 AND status NOT IN ('filled','canceled','expired','rejected','failed','skipped','done_for_day')`, [a.id])).rows;
+        const kids = (await query(`SELECT id FROM core_manual_orders WHERE parent_id = $1 AND tif = 'day' AND status NOT IN ('filled','canceled','expired','rejected','failed','skipped','done_for_day')`, [a.id])).rows;
         for (const k of kids) await cancelOrder(userId, k.id).catch(() => {});
         _tell(userId, `🏛️ *Core* — multi-day ${a.side} for ${a.symbol} stopped: ${a.symbol} was removed from Core or set to 0%.`);
     }
@@ -924,7 +1190,7 @@ async function _refreshOpen(userId) {
     const rows = (await query(
         `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS "limitPrice", status, order_id, notified_status
          FROM core_manual_orders WHERE user_id = $1 AND order_id IS NOT NULL
-           AND status NOT IN ('filled','canceled','expired','rejected','failed') AND created_at > NOW() - INTERVAL '10 days'`,
+           AND status NOT IN ('filled','canceled','expired','rejected','failed') AND (created_at > NOW() - INTERVAL '10 days' OR tif = 'gtc')`,
         [String(userId)])).rows;
     if (!rows.length) return [];
     const { base, headers } = await _ownBroker(userId);
@@ -945,7 +1211,7 @@ async function listOrders(userId) {
     const r = await query(
         `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS "limitPrice", keep_cash AS "keepCash", status,
                 filled_qty::float AS "filledQty", filled_price::float AS "filledPrice", created_at AS "createdAt", et_date::text AS "etDate",
-                run_at AS "runAt", detail->>'skipped' AS "skipReason", parent_id AS "parentId"
+                run_at AS "runAt", detail->>'skipped' AS "skipReason", parent_id AS "parentId", tif
          FROM core_manual_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [String(userId)]);
     return r.rows.map(x => ({ ...x, open: !FINAL.has(x.status) }));
 }
@@ -953,8 +1219,9 @@ async function listOrders(userId) {
 /** Cancel one of this user's own open Core orders. */
 async function cancelOrder(userId, id) {
     await ensureTables();
-    const r = (await query(`SELECT id, symbol, side, status, order_id FROM core_manual_orders WHERE id = $1 AND user_id = $2`, [Number(id), String(userId)])).rows[0];
+    const r = (await query(`SELECT id, symbol, side, status, order_id, tif, parent_id FROM core_manual_orders WHERE id = $1 AND user_id = $2`, [Number(id), String(userId)])).rows[0];
     if (!r) { const e = new Error('Order not found.'); e.status = 404; throw e; }
+    if (r.tif === 'gtc' && r.parent_id && !FINAL.has(r.status)) return cancelStanding(userId, r.parent_id); // the held order IS the multi-day order
     if (r.status === 'scheduled') {
         // Not sent yet: cancel in the app. The WHERE guards the race with the scheduler claiming it.
         const c = await query(`UPDATE core_manual_orders SET status = 'canceled', notified_status = 'canceled' WHERE id = $1 AND status = 'scheduled' RETURNING id`, [r.id]);
@@ -995,15 +1262,15 @@ async function runOrderWatchTick() {
     await ensureTables();
     const users = (await query(
         `SELECT DISTINCT user_id FROM core_manual_orders
-         WHERE order_id IS NOT NULL AND created_at > NOW() - INTERVAL '10 days'
+         WHERE order_id IS NOT NULL AND (created_at > NOW() - INTERVAL '10 days' OR tif = 'gtc')
            AND (status NOT IN ('filled','canceled','expired','rejected','failed') OR COALESCE(notified_status,'') <> status)`)).rows;
     for (const { user_id: uid } of users) {
         try {
             await _refreshOpen(uid);
             await syncKeepCash(uid).catch(() => {});
             const rows = (await query(
-                `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS lim, status, filled_qty::float AS fq, filled_price::float AS fp, notified_status, parent_id
-                 FROM core_manual_orders WHERE user_id = $1 AND order_id IS NOT NULL AND created_at > NOW() - INTERVAL '10 days'
+                `SELECT id, symbol, side, qty::float AS qty, limit_price::float AS lim, status, filled_qty::float AS fq, filled_price::float AS fp, notified_status, parent_id, tif
+                 FROM core_manual_orders WHERE user_id = $1 AND order_id IS NOT NULL AND (created_at > NOW() - INTERVAL '10 days' OR tif = 'gtc')
                    AND COALESCE(notified_status,'') <> status`, [uid])).rows;
             for (const r of rows) {
                 let msg = null;
@@ -1012,7 +1279,12 @@ async function runOrderWatchTick() {
                 else if (r.status === 'expired') msg = `🏛️ *Core* — your ${r.side} order for ${r.qty} ${r.symbol} at limit $${r.lim.toFixed(2)} expired at the close${r.fq > 0 ? ` (${r.fq} filled @ $${Number(r.fp).toFixed(2)})` : ' unfilled'}.`;
                 else if (r.status === 'rejected') msg = `🏛️ *Core* — the broker rejected your ${r.side} order for ${r.symbol}. Nothing was traded.`;
                 else if (r.status === 'canceled') msg = `🏛️ *Core* — your ${r.side} order for ${r.symbol} was canceled${r.fq > 0 ? ` (${r.fq} filled @ $${Number(r.fp).toFixed(2)} before that)` : ''}.`;
-                if (r.parent_id) {
+                if (r.tif === 'gtc') {
+                    // A whole-share order held at Alpaca: fills are announced here; how it ended (canceled, expired…)
+                    // is announced once by the multi-day tick.
+                    if (['canceled', 'expired', 'rejected'].includes(r.status)) msg = null;
+                    else if (msg) msg = msg.replace('🏛️ *Core* — your ', '🏛️ *Core* — multi-day (held at Alpaca): your ');
+                } else if (r.parent_id) {
                     // One day of a multi-day order: quiet when nothing happened (unfilled expiry, or canceled), and
                     // a fill that brings the stock to its target ends the multi-day order right away (cold review #11).
                     if ((r.status === 'expired' && !(r.fq > 0)) || r.status === 'canceled') msg = null;
@@ -1020,7 +1292,7 @@ async function runOrderWatchTick() {
                 }
                 await query(`UPDATE core_manual_orders SET notified_status = $2 WHERE id = $1`, [r.id, r.status]); // quiet states (new, accepted…) just advance
                 if (msg) require('./telegramAlertService').sendMessage(uid, msg).catch(() => {});
-                if (r.parent_id && r.status === 'filled') await _checkStandingDone(uid, r).catch(err => logger.warn('[CoreManual] Done-check failed', { error: err.message }));
+                if (r.parent_id && r.tif !== 'gtc' && r.status === 'filled') await _checkStandingDone(uid, r).catch(err => logger.warn('[CoreManual] Done-check failed', { error: err.message }));
             }
         } catch (err) {
             logger.warn('[CoreManual] Order watch failed', { userId: uid, error: err.message });
@@ -1031,7 +1303,8 @@ async function runOrderWatchTick() {
 module.exports = {
     listOrders, cancelOrder, runOrderWatchTick, runScheduledTick, runCoreOrderTicks,
     preview, execute, schedule, createStanding, cancelStanding, listStanding, runStandingTick,
-    coreSkipSymbols, openBuyNotional, onCoreTargetsChanged, releaseHeldCash, getHeldCash, syncKeepCash, ensureTables,
+    coreSkipSymbols, openBuyNotional, onCoreTargetsChanged, releaseHeldCash, getHeldCash, syncKeepCash, ensureTables, hasOpenGtc,
+    _cancelAndConfirm, wholeSharesNeeded, _gtcStep,
     // pure, for tests
     suggestedLimit, checkLimit, planSell, planBuy, fifoSale, washSaleRisk, roundPrice, MIN_ORDER_USD,
     nextSessionDay, sessionInfo, resolveRunAt, standingEndDay, standingRunMin, PASSIVE_MAX_MULTIDAY,

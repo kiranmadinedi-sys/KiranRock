@@ -929,11 +929,18 @@ const alpacaBroker = (() => {
                 `${baseUrl}/v2/orders?status=open&symbols=${encodeURIComponent(symbol)}&limit=50`,
                 { headers }
             );
-            for (const o of openOrders) {
+            // A Core whole-share order held at Alpaca (client_order_id core-gtc-…) is the user's own multi-day order:
+            // never cancel it here (cold review 2026-12-25). Its shares stay held; this sell uses what is free.
+            const { isCoreGtcOrder } = require('../utils/coreOrderIds');
+            const toCancel = openOrders.filter(o => !isCoreGtcOrder(o));
+            for (const o of openOrders.filter(isCoreGtcOrder)) {
+                logger.info('[Broker:Alpaca] Sparing a Core multi-day order before sell', { symbol, orderId: o.id, side: o.side });
+            }
+            for (const o of toCancel) {
                 await axios.delete(`${baseUrl}/v2/orders/${o.id}`, { headers }).catch(() => {});
                 logger.info('[Broker:Alpaca] Cancelled open order before sell', { symbol, orderId: o.id, type: o.type, status: o.status });
             }
-            if (openOrders.length > 0) {
+            if (toCancel.length > 0) {
                 // Wait until Alpaca actually releases the shares. A fixed 2s pause was not
                 // always enough: cancelling a bracket's take-profit also cancels its held stop
                 // leg, and while both sit in pending_cancel the sell is rejected with 403
@@ -1456,7 +1463,7 @@ module.exports = {
                     const { client: alpacaClient } = await alpacaBroker.getClientForUser(userId);
                     const openOrders = await alpacaClient.getOrders({ status: 'open', limit: 500 });
                     for (const order of openOrders) {
-                        if (coreOrderIds.has(String(order.id)) || String(order.client_order_id || '').startsWith('core-manual-')) {
+                        if (coreOrderIds.has(String(order.id)) || String(order.client_order_id || '').startsWith('core-')) {
                             logger.info('[ARROW-EOD] Preserving Core order — expires at the close by itself', {
                                 userId, orderId: order.id, symbol: order.symbol, side: order.side
                             });

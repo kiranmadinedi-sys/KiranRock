@@ -130,6 +130,7 @@ async function _getAlpacaData(userId, forceRefresh = false) {
         // real bracket stop-loss leg is correctly picked up here, not just standalone stops.
         for (const o of openOrders) {
             if (o.side !== 'sell') continue;
+            if (require('../utils/coreOrderIds').isCoreOrder(o)) continue; // a Core sell-down order is not a stop or target
             const sym = (o.symbol || '').toUpperCase();
             if (!result.stopMap[sym]) result.stopMap[sym] = { stopPrice: null, targetPrice: null };
             if (o.type === 'stop' || o.type === 'stop_limit' || o.type === 'trailing_stop') {

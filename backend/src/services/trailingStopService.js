@@ -185,7 +185,7 @@ async function adjustForUser(userId) {
             // orphans happened. Cancel any sell orders still open for this symbol right
             // here, on the very next polling cycle, rather than waiting on the separate
             // reconciler to catch it after the fact (raised via review, 2026-07-11).
-            const leftoverOrders = openOrders.filter(o => o.symbol === symbol && o.side === 'sell');
+            const leftoverOrders = openOrders.filter(o => o.symbol === symbol && o.side === 'sell' && !require('../utils/coreOrderIds').isCoreOrder(o));
             for (const leftover of leftoverOrders) {
                 try {
                     await _cancelOrder(keyId, secretKey, base, leftover.id);

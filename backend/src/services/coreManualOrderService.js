@@ -41,6 +41,13 @@ function checkLimit(limitPrice, quote, side = null, { passiveMax = null } = {}) 
 }
 const PASSIVE_MAX_MULTIDAY = 0.5;
 
+/** The "may not fill" hint: a multi-day order is sent again the next trading day, a one-day order is not. */
+function _fillNote(where, multiDay) {
+    return multiDay
+        ? `Your limit is ${where} the current price — it may not fill on a given day. Whatever doesn't fill expires at that day's close and the app sends it again the next trading day, until the end date.`
+        : `Your limit is ${where} the current price — it may not fill today. Unfilled shares expire at the close.`;
+}
+
 /**
  * How much to sell so the holding comes down to its target — never below it.
  * value = the core part's market value now; qty = shares held (core part).
@@ -415,14 +422,14 @@ async function preview(userId, { symbol, side, limitPrice } = {}, now = new Date
         const reinvest = await _reinvestList(userId, ctx.equity).catch(() => []);
         return { ...base, ...plan, tax, washSale, reinvestInto: reinvest.filter(r => r.symbol !== symbol),
             cancelNote: `Any open order on ${symbol} (for example a resting Core buy) is cancelled first, so the shares are free to sell.`,
-            fillNote: limit > ctx.quote ? 'Your limit is above the current price — it may not fill today. Unfilled shares expire at the close.' : null };
+            fillNote: limit > ctx.quote ? _fillNote('above', multiDay) : null };
     }
     const maxOrderUsd = parseFloat(process.env.MAX_BOT_INVESTMENT_USD || '5000') * 0.98;
     const plan = planBuy({ equity: ctx.equity, targetPct: ctx.row.targetPct, value: ctx.value, cash: Math.max(0, (ctx.cash || 0) - (ctx.openBuyUsd || 0)),
         reservePct: ctx.settings.cashReservePct, heldCashUsd: ctx.heldCashUsd, limitPrice: limit, maxOrderUsd });
     if (!plan.ok) return { ...base, ...plan };
     return { ...base, ...plan,
-        fillNote: limit < ctx.quote ? 'Your limit is below the current price — it may not fill today. Unfilled shares expire at the close.' : null };
+        fillNote: limit < ctx.quote ? _fillNote('below', multiDay) : null };
 }
 
 /**

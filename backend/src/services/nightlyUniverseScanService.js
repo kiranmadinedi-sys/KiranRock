@@ -310,6 +310,30 @@ function _computeTier(marketCap) {
  * are additionally stored as their own metadata fields so a report can group
  * by the stable code without re-parsing exclusion_reason's free text.
  */
+// Stale-ticker guard. Measured against the NEWEST bar in daily_bars, not today's date, so a
+// missed EOD ingestion (every symbol a few days old) can never mark the whole universe stale.
+const STALE_BAR_DAYS = 7; // calendar days; covers a long holiday weekend
+async function findStaleSymbols(symbols) {
+    const stale = new Map();
+    if (!symbols || symbols.length === 0) return { stale, newest: null };
+    const nr = await query(`SELECT MAX(timestamp)::date::text AS newest FROM daily_bars WHERE timestamp > NOW() - INTERVAL '30 days'`);
+    const newest = nr.rows[0]?.newest;
+    if (!newest) return { stale, newest: null }; // table itself stale/empty: don't judge anyone
+    const r = await query(
+        `SELECT s.symbol, (SELECT MAX(b.timestamp)::date::text FROM daily_bars b
+                            WHERE b.symbol = s.symbol AND b.timestamp > $2::date - INTERVAL '400 days') AS last
+         FROM unnest($1::text[]) AS s(symbol)`, [symbols, newest]);
+    for (const row of r.rows) {
+        if (!row.last || isStale(row.last, newest)) stale.set(row.symbol, row.last);
+    }
+    return { stale, newest };
+}
+function isStale(lastDate, newestDate) {
+    if (!lastDate) return true;
+    const days = (Date.parse(newestDate + 'T00:00:00Z') - Date.parse(lastDate + 'T00:00:00Z')) / 86400000;
+    return days > STALE_BAR_DAYS;
+}
+
 async function _upsert(symbol, date, analysis, passedPrescreen, exclusionReason, skipInfo = null) {
     const tier = _computeTier(analysis?.marketCap);
     const metadata = analysis ? analysis : (skipInfo ? { skipCode: skipInfo.code, skipDetail: skipInfo.detail } : {});
@@ -555,6 +579,24 @@ async function runNightlyUniverseScan(opts = {}) {
             } catch (e) {
                 console.warn('[NightlyScan] Could not load done-set, scanning full universe:', e.message);
             }
+        }
+
+        // Stale-ticker guard (2026-12-26): a delisted/acquired/halted stock keeps its last
+        // daily bars, and scoring those frozen bars produced STRONG BUYs (KVUE 94 on bars
+        // ending 10-29; 48 of 3,111 symbols on the 12-24 scan, 5 scored 80+).
+        try {
+            const { stale, newest } = await findStaleSymbols(symbols);
+            if (stale.size > 0) {
+                for (const [sym, last] of stale) {
+                    await _upsert(sym, today, null, false,
+                        `stale price data: last daily bar ${last || 'none'} (newest in table ${newest})`,
+                        { code: SKIP_REASONS.STALE_PRICE_DATA, detail: `last bar ${last || 'none'}` }).catch(() => {});
+                }
+                symbols = symbols.filter(s => !stale.has(s));
+                console.log(`[NightlyScan] Stale-ticker guard: skipped ${stale.size} symbols with no daily bar for ${STALE_BAR_DAYS}+ days (newest bar ${newest})`);
+            }
+        } catch (e) {
+            console.warn('[NightlyScan] Stale-ticker guard unavailable, scanning without it:', e.message);
         }
 
         // Wrap as minimal objects so the rest of the loop only needs symbol strings
@@ -951,7 +993,7 @@ async function getSkipReasonBreakdown(date = _todayET()) {
 
 function formatSkipReasonBreakdown({ date, total, byCode, byFamily }) {
     const lines = [`📋 *Skip Reason Breakdown* — ${date}`, '', `Total skipped: ${total}`, ''];
-    const familyOrder = ['DATA', 'STRATEGY', 'RISK', 'SYSTEM', 'RELIABILITY'];
+    const familyOrder = ['DATA', 'STRATEGY', 'RISK', 'UNIVERSE', 'SYSTEM', 'RELIABILITY'];
     lines.push('*By family:*');
     for (const family of familyOrder) {
         if (byFamily[family]) lines.push(`  ${family.padEnd(11)} ${byFamily[family]}`);
@@ -961,4 +1003,4 @@ function formatSkipReasonBreakdown({ date, total, byCode, byFamily }) {
     return lines.join('\n');
 }
 
-module.exports = { _net, runNightlyUniverseScan, rescanSymbol, rescanFailedSymbols, isScanRunning, getScanStartTime, getScanTargetDate, getSkipReasonBreakdown, formatSkipReasonBreakdown, _isErrorLikeCategory, _isNonTradingDayET };
+module.exports = { findStaleSymbols, isStale, STALE_BAR_DAYS, _net, runNightlyUniverseScan, rescanSymbol, rescanFailedSymbols, isScanRunning, getScanStartTime, getScanTargetDate, getSkipReasonBreakdown, formatSkipReasonBreakdown, _isErrorLikeCategory, _isNonTradingDayET };

@@ -1636,6 +1636,9 @@ const SKIP_REASONS = Object.freeze({
     WEINSTEIN_STAGE_4:   'WEINSTEIN_STAGE_4',
     RISK_FLAG_HARD_SKIP: 'RISK_FLAG_HARD_SKIP',
     INTERNAL_ERROR:      'INTERNAL_ERROR',
+    // 2026-12-26: no new daily bar for 7+ days vs the newest bar in the table — delisted,
+    // acquired or halted. Set by the nightly scan before analysis (KVUE scored 94 on frozen bars).
+    STALE_PRICE_DATA:    'STALE_PRICE_DATA',
 });
 
 // Coarse family per code, for a daily rollup ("why did we miss N candidates today":
@@ -1651,6 +1654,8 @@ const SKIP_REASON_FAMILIES = Object.freeze({
     [SKIP_REASONS.WEINSTEIN_STAGE_4]:    'STRATEGY',
     [SKIP_REASONS.RISK_FLAG_HARD_SKIP]:  'RISK',
     [SKIP_REASONS.INTERNAL_ERROR]:       'SYSTEM',
+    // Not DATA: dead tickers are expected every night and must not trip the error-rate alert.
+    [SKIP_REASONS.STALE_PRICE_DATA]:     'UNIVERSE',
 });
 function getSkipReasonFamily(code) {
     return SKIP_REASON_FAMILIES[code] || 'RELIABILITY';

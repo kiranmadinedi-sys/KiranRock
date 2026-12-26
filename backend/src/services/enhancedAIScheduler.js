@@ -1692,6 +1692,7 @@ function startScheduler() {
         runWeeklyParameterHealthCheck();   // Friday 15:45 ET: health check + backtest summary
         runWeeklyPnlReport();              // Friday 16:10 ET: realized $/day per account vs target
         runWeeklyScoreValidation();        // Saturday 10:00 ET: which score components actually predict returns
+        runWeeklySignalScorecard();        // Saturday 10:30 ET: AI layers, ORACLE verdicts, buy gates vs 5-day returns
         runWeeklyMarketStudy();            // Saturday 11:00 ET: exits + picking methods tested on ALL ≥80 candidates
         runWeeklyInsiderSweep();           // Saturday 12:00 ET: insider trades for every scanned ticker (research archive)
         runWeeklyResearchAgent();          // Saturday 12:00 ET: Gemini writes new ideas into the lab queue from the week + lab memory
@@ -1800,6 +1801,31 @@ async function runWeeklyScoreValidation() {
         await require('./scoreComponentValidationService').runWeeklyReport();
     } catch (err) {
         console.error('[ScoreValidation] Error:', err.message);
+    }
+}
+
+// Saturday 10:30+ ET (after the 10:00 score validation, whose flags it repeats): signal
+// scorecard — AI layers, ORACLE verdicts and buy gates vs 5-day returns. Report only.
+// Once per Saturday; skips if this Saturday's row already exists (restart-safe).
+let _signalScorecardRanDate = null;
+async function runWeeklySignalScorecard() {
+    const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: 'numeric', hour12: false,
+        year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(new Date());
+    const get = t => parts.find(p => p.type === t).value;
+    const etDate = `${get('year')}-${get('month')}-${get('day')}`;
+    const hour = parseInt(get('hour'), 10), minute = parseInt(get('minute'), 10);
+    if (get('weekday') !== 'Sat' || !((hour === 10 && minute >= 30) || hour === 11)) return;
+    if (_signalScorecardRanDate === etDate) return;
+    _signalScorecardRanDate = etDate;
+    try {
+        const { query } = require('../config/database');
+        const done = await query(`SELECT 1 FROM signal_scorecard WHERE (run_at AT TIME ZONE 'America/New_York')::date = $1::date LIMIT 1`, [etDate]).catch(() => ({ rows: [] }));
+        if (done.rows.length) return;
+        await require('./signalScorecardService').runWeeklyReport();
+    } catch (err) {
+        console.error('[SignalScorecard] Error:', err.message);
     }
 }
 

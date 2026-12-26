@@ -123,11 +123,14 @@ router.get('/summary', async (req, res) => {
         // Latest options-lab results (own-trade replay, CSP backtest).
         safe(query(`SELECT DISTINCT ON (kind) kind, created_at, result FROM options_lab_runs ORDER BY kind, created_at DESC`), []),
     ]);
+    // Latest signal scorecard (2026-12-26, signalScorecardService). Table may not exist before its first run.
+    const scorecardRows = await safe(query(`SELECT run_at, results FROM signal_scorecard ORDER BY id DESC LIMIT 1`), []);
     const rvBy = new Map(rvRows.filter(r => r.n >= 15).map(r => [r.symbol, r.rv20]));
     const optionsLab = Object.fromEntries(optionsRuns.map(r => [r.kind, { at: r.created_at, ...r.result }]));
     res.json({ ideas, shadow: { daily: shadowDaily, byVerdict: shadowByVerdict, matrix: shadowMatrix },
                news: { types: newsTypes, range: newsRange[0] || {} }, spend: { daily: spendDaily, byService: spendByService, subscriptions: subs },
-               iv: ivSummary(ivRows, rvBy), tips, optionsLab });
+               iv: ivSummary(ivRows, rvBy), tips, optionsLab,
+               scorecard: scorecardRows[0] ? { at: scorecardRows[0].run_at, ...scorecardRows[0].results } : null });
 });
 
 module.exports = router;

@@ -5,7 +5,7 @@ import { getApiBaseUrl } from '../config';
 
 /** Lab (2026-11-12, admin only): research ideas, ORACLE shadow test, news events, AI spend. Read-only. */
 
-const TABS = ['Daily tips', 'Ideas', 'ORACLE shadow', 'News events', 'Options IV', 'Options lab', 'AI spend'] as const;
+const TABS = ['Daily tips', 'Ideas', 'Signal scorecard', 'ORACLE shadow', 'News events', 'Options IV', 'Options lab', 'AI spend'] as const;
 type Tab = typeof TABS[number];
 
 const card = 'bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-5';
@@ -60,6 +60,18 @@ function IvChart({ history }: { history: { d: string; iv: number }[] }) {
             <text x={4} y={H - P} fontSize="11" className="fill-slate-500">{`${(lo * 100).toFixed(0)}%`}</text>
         </svg>
     );
+}
+
+/** Colour + words for a scorecard verdict. */
+function VerdictBadge({ v }: { v: string }) {
+    const map: Record<string, [string, string]> = {
+        helps: ['bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300', 'helps'],
+        hurts: ['bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300', 'hurts'],
+        'costing money': ['bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300', 'costing money'],
+        protecting: ['bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300', 'protecting'],
+    };
+    const [cls, txt] = map[v] || ['bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-300', 'unclear'];
+    return <span className={`px-2 py-0.5 rounded text-xs font-medium ${cls}`}>{txt}</span>;
 }
 
 export default function LabPage() {
@@ -123,6 +135,7 @@ export default function LabPage() {
                         <b>What happens every Saturday (Central time):</b>
                         <ul className="list-disc ml-5 mt-1 space-y-0.5">
                             <li>9 AM: checks which parts of the bot&apos;s stock score really predicted this week&apos;s moves</li>
+                            <li>9:30 AM: signal scorecard: AI layers, ORACLE and each buy gate, keep or switch off (<b>Signal scorecard</b> tab)</li>
                             <li>11 AM: Gemini (AI) reads the week&apos;s results and past Lab lessons, then writes new ideas</li>
                             <li>12 PM: every new idea is tested; results appear in the <b>Ideas</b> tab</li>
                         </ul>
@@ -132,6 +145,7 @@ export default function LabPage() {
                         <ul className="list-disc ml-5 mt-1 space-y-0.5">
                             <li><b>Daily tips:</b> a short evening note in plain English: market mood, top-scored stocks, news on our holdings, one lesson.</li>
                             <li><b>Ideas:</b> every idea tested, with the result in plain words.</li>
+                            <li><b>Signal scorecard:</b> for each part of the bot (AI layers, ORACLE, each buy gate), whether the stocks it favoured or blocked really did better or worse over the next 5 days. Shows what to keep and what could be switched off.</li>
                             <li><b>ORACLE shadow:</b> a contest between our free local AI and Gemini, judging the same stocks. Only the local AI&apos;s answer is used to trade.</li>
                             <li><b>News events:</b> 3 years of headlines sorted by type (earnings, upgrades, lawsuits…), raw material for news-based ideas.</li>
                             <li><b>Options IV:</b> how big a price swing the options market expects for each stock (higher = more nervous), and whether that&apos;s more or less than the stock really moves.</li>
@@ -439,6 +453,73 @@ export default function LabPage() {
                                 <p className="text-xs text-slate-500 mt-2">Sorted by recent results. Hover a row to see why it passed or failed. Showing the top 40.</p>
                             </>)}
                         </div>
+                    </div>
+                );
+            })()}
+
+            {tab === 'Signal scorecard' && (() => {
+                const sc = data.scorecard;
+                if (!sc) return <div className={card}><p className="text-sm text-slate-600 dark:text-slate-400">No scorecard yet. It runs every Saturday at 9:30 AM CT.</p></div>;
+                const row = (g: any, key: string) => (
+                    <tr key={key} className="border-t border-slate-100 dark:border-slate-700">
+                        <td className={td}>{g.value ?? g.gate}</td>
+                        <td className={td}>{num(g.n)}</td>
+                        <td className={td}>{pct(g.diff ?? g.vsPool)}</td>
+                        <td className={td}>{pct(g.diffOlder)} / {pct(g.diffNewer)}</td>
+                        <td className={td}>{g.t}</td>
+                        <td className={td}><VerdictBadge v={g.verdict} /></td>
+                    </tr>
+                );
+                const head = (first: string, diffLabel: string) => (
+                    <thead><tr><th className={th}>{first}</th><th className={th}>Stocks</th><th className={th}>{diffLabel}</th><th className={th}>Older / newer half</th><th className={th}>t</th><th className={th}>Verdict</th></tr></thead>
+                );
+                return (
+                    <div className="space-y-4">
+                        <div className={card}>
+                            <p className="text-sm text-slate-700 dark:text-slate-300">
+                                <b>In plain words:</b> for each part of the bot, did the stocks it liked (or blocked) actually do better or worse?
+                                Each stock is bought at the next morning&apos;s open and sold 5 trading days later, and compared with the other stocks from the same day, so a good or bad week for the whole market doesn&apos;t count.
+                                A verdict needs a clear result (t of 2 or more) <b>and</b> the same direction in both the older and the newer half of the period. <b>Report only: nothing changes without your approval.</b>
+                            </p>
+                            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">Window {sc.windowStart} → {sc.windowEnd} · {num(sc.nightlyRows)} stock-days ({num(sc.pool80Rows)} scored 80+) · run {day(sc.at)}</p>
+                        </div>
+
+                        <div className={card}>
+                            <h3 className="font-semibold text-slate-900 dark:text-white">AI layers, inside the 80+ pool (where the bot buys)</h3>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">&ldquo;vs rest&rdquo; = how much better or worse these stocks did than the other 80+ stocks the same day.</p>
+                            <div className="overflow-x-auto"><table className="w-full text-sm">{head('Layer = value', 'vs rest, 5 days')}
+                                <tbody>{(sc.layers || []).flatMap((l: any) => l.pool80.length
+                                    ? l.pool80.map((g: any) => row({ ...g, value: `${l.label} = ${g.value}` }, l.key + g.value))
+                                    : [<tr key={l.key} className="border-t border-slate-100 dark:border-slate-700"><td className={td}>{l.label}</td><td className={td} colSpan={5}>too few stocks on one side to judge</td></tr>])}</tbody>
+                            </table></div>
+                        </div>
+
+                        <div className={card}>
+                            <h3 className="font-semibold text-slate-900 dark:text-white">ORACLE verdicts on live candidates</h3>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">{num(sc.oracle?.n)} checks with a 5-day result. Only the local model&apos;s answer is used to trade; Gemini runs alongside for comparison.</p>
+                            <div className="overflow-x-auto"><table className="w-full text-sm">{head('Model: verdict', 'vs other checks')}
+                                <tbody>
+                                    {(sc.oracle?.local || []).map((g: any) => row({ ...g, value: `Local: ${g.value}` }, 'l' + g.value))}
+                                    {(sc.oracle?.gemini || []).map((g: any) => row({ ...g, value: `Gemini: ${g.value}` }, 'g' + g.value))}
+                                </tbody>
+                            </table></div>
+                        </div>
+
+                        <div className={card}>
+                            <h3 className="font-semibold text-slate-900 dark:text-white">Buy gates: what they blocked vs the 80+ pool</h3>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">Positive = the gate blocked stocks that did <b>better</b> than the pool (costing money). Negative = it blocked laggards (protecting). Gates with fewer than 20 blocked stocks are left out.</p>
+                            <div className="overflow-x-auto"><table className="w-full text-sm">{head('Gate', 'Blocked vs pool, 5 days')}
+                                <tbody>{(sc.gates || []).map((g: any) => row(g, g.gate))}</tbody>
+                            </table></div>
+                        </div>
+
+                        {sc.components && (
+                            <div className={card}>
+                                <h3 className="font-semibold text-slate-900 dark:text-white">Score components (weekly validation, {sc.components.window})</h3>
+                                <p className="mt-2 text-sm text-slate-700 dark:text-slate-300"><b>Counted in the score but hurting in both halves:</b> {sc.components.hurts.length ? sc.components.hurts.map((c: any) => `${c.component} ${pct(c.diff)}`).join(', ') : 'none'}</p>
+                                <p className="mt-1 text-sm text-slate-700 dark:text-slate-300"><b>Switched off but helping in both halves:</b> {sc.components.unscoredHelps.length ? sc.components.unscoredHelps.map((c: any) => `${c.component} ${pct(c.diff)}`).join(', ') : 'none'}</p>
+                            </div>
+                        )}
                     </div>
                 );
             })()}

@@ -170,20 +170,40 @@ async function buildReport(userId, weekStart, weekEnd) {
     const spyReturn = marketCtx.spy;
 
     // ─── Alpha capture per open position ───────────────────────────────────
+    // Fixed 2026-12-27: alpha used to subtract THIS WEEK's SPY move from the position's whole-holding
+    // return, and the return column multiplied an already-percent value by 100 (ANT showed +3767%).
+    // Alpha is now the position's return minus SPY's return over the same period (SPY close on the last
+    // trading day on/before the first buy → latest SPY close).
+    const _spyCloses = await query(
+        `SELECT d::text AS d, c::float AS c FROM history_bars WHERE symbol = 'SPY' AND d >= CURRENT_DATE - 800 ORDER BY d`
+    ).then(r => r.rows).catch(() => []);
+    const _spyNow = _spyCloses.length ? _spyCloses[_spyCloses.length - 1].c : null;
+    const _spyOn = (date) => {
+        if (!date || !_spyCloses.length) return null;
+        const day = new Date(date).toISOString().slice(0, 10);
+        let lo = 0, hi = _spyCloses.length - 1, hit = null;
+        while (lo <= hi) { const mid = (lo + hi) >> 1; if (_spyCloses[mid].d <= day) { hit = _spyCloses[mid].c; lo = mid + 1; } else hi = mid - 1; }
+        return hit;
+    };
+    let _sectorOf = () => null;
+    try { const sm = require('./sectorMetadataService'); if (typeof sm.getSector === 'function') _sectorOf = sm.getSector; } catch (_) { /* sector stays Unknown */ }
     const positionsWithAlpha = openHoldings.map(h => {
         const entryPrice   = parseFloat(h.average_price || 0);
         const currentPrice = parseFloat(h.current_price || entryPrice);
         const stockReturn  = entryPrice > 0 ? ((currentPrice - entryPrice) / entryPrice * 100) : null;
-        const alpha        = stockReturn != null && spyReturn != null ? parseFloat((stockReturn - spyReturn).toFixed(2)) : null;
+        const spyThen      = _spyOn(h.purchase_date);
+        const spySince     = spyThen && _spyNow ? (_spyNow / spyThen - 1) * 100 : null;
+        const alpha        = stockReturn != null && spySince != null ? parseFloat((stockReturn - spySince).toFixed(2)) : null;
         return {
             symbol:        h.symbol,
-            sector:        h.sector || 'Unknown',
+            sector:        h.sector || _sectorOf(h.symbol) || 'Unknown',
             qty:           parseFloat(h.quantity),
             entryPrice,
             currentPrice,
             gainLoss:      parseFloat(h.gain_loss || 0),
-            gainLossPct:   parseFloat(h.gain_loss_percent || 0) * 100,
+            gainLossPct:   stockReturn != null ? parseFloat(stockReturn.toFixed(2)) : 0,
             stockReturn,
+            spySince:      spySince != null ? parseFloat(spySince.toFixed(2)) : null,
             alpha,
             since:         h.purchase_date
         };
@@ -209,7 +229,7 @@ async function buildReport(userId, weekStart, weekEnd) {
     const insights = [];
 
     if (positionsWithAlpha.length > 0 && spyReturn != null) {
-        insights.push(`${beatingSpyCount} of ${positionsWithAlpha.length} open positions are outperforming SPY (${spyReturn > 0 ? '+' : ''}${spyReturn}% this week)`);
+        insights.push(`${beatingSpyCount} of ${positionsWithAlpha.length} open positions are beating SPY since they were bought`);
     }
     if (avgAlpha != null) {
         const sign = avgAlpha >= 0 ? '+' : '';

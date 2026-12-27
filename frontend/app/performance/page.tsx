@@ -1055,7 +1055,7 @@ export default function PerformancePage() {
                                                             <th className="text-right py-1 pr-2">Entry</th>
                                                             <th className="text-right py-1 pr-2">Current</th>
                                                             <th className="text-right py-1 pr-2">Return</th>
-                                                            <th className="text-right py-1 pr-2">Alpha vs SPY</th>
+                                                            <th className="text-right py-1 pr-2" title="Return since first buy minus SPY over the same period">vs SPY since buy</th>
                                                         </tr>
                                                     </thead>
                                                     <tbody>

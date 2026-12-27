@@ -54,6 +54,15 @@ const FEATURES = {
     // open, so how far that open gapped is known at the moment of entry (2026-11-13).
     nextGap: 'next open vs today\'s close % (known at the entry open)',
 };
+/**
+ * Events computed from data rather than read from news (2026-12-27):
+ *   insider_cluster — 3+ different company insiders (people, not funds/LPs) bought shares on the open
+ *     market (SEC Form 4 code P, $10k+ each) within 30 days. Signal day = the filing that made it 3,
+ *     so the simulated buy is the next open after the cluster became public.
+ */
+const DERIVED_EVENTS = ['insider_cluster'];
+const INSIDER_ENTITY_RE = '(L\\.?P\\.?|LLC|L\\.L\\.C|Capital|Management|Fund|Trust|Partners|Holdings|Inc\\.?|Corp|Ltd|Advisors|Group|Investments|Associates|Company|Co\\.)';
+
 const OPS = {
     '>': (x, v) => x > v, '>=': (x, v) => x >= v, '<': (x, v) => x < v, '<=': (x, v) => x <= v,
     between: (x, v) => x >= v[0] && x <= v[1],
@@ -85,7 +94,7 @@ function validateSpec(spec) {
     const events = spec?.event == null ? null : [].concat(spec.event);
     if (events) {
         const { EVENT_TYPES } = require('./newsEventService');
-        for (const e of events) if (!EVENT_TYPES.includes(e) || e === 'noise') throw new Error(`unknown event ${e}`);
+        for (const e of events) if ((!EVENT_TYPES.includes(e) && !DERIVED_EVENTS.includes(e)) || e === 'noise') throw new Error(`unknown event ${e}`);
     }
     if (!spec || !Array.isArray(spec.when) || (!spec.when.length && !events)) throw new Error('spec.when must be a non-empty list (or give an event)');
     for (const c of spec.when) {
@@ -115,8 +124,32 @@ function eventSignalDay(etDate, preOpen, calendar, calIdx) {
     return entry >= 1 && entry < calendar.length ? calendar[entry - 1] : null;
 }
 
+async function _insiderClusterDays(calendar, calIdx) {
+    const r = await query(
+        `WITH p AS (
+             SELECT symbol, name, transaction_date AS td, filing_date AS fd
+             FROM insider_transactions
+             WHERE transaction_code = 'P' AND NOT is_derivative
+               AND ABS(change::numeric * price::numeric) >= 10000
+               AND name !~* $1
+         )
+         SELECT DISTINCT a.symbol, a.fd::text AS d
+         FROM p a
+         WHERE (SELECT COUNT(DISTINCT b.name) FROM p b
+                WHERE b.symbol = a.symbol AND b.fd <= a.fd
+                  AND b.td BETWEEN a.td - 30 AND a.td) >= 3`, [INSIDER_ENTITY_RE]);
+    const set = new Set();
+    for (const row of r.rows) {
+        const sd = eventSignalDay(row.d, false, calendar, calIdx); // filings land after the open: buy the next open
+        if (sd) set.add(`${row.symbol}|${sd}`);
+    }
+    return set;
+}
+
 async function _eventDays(types, calendar, calIdx) {
     const sets = new Map(types.map(t => [t, new Set()]));
+    if (types.includes('insider_cluster')) sets.set('insider_cluster', await _insiderClusterDays(calendar, calIdx));
+    types = types.filter(t => !DERIVED_EVENTS.includes(t));
     if (!types.length) return sets;
     const r = await query(
         `SELECT symbol, event_type, (created_at AT TIME ZONE 'America/New_York')::date::text AS d,
@@ -527,6 +560,6 @@ async function runWeekly() {
 
 module.exports = {
     ensureTable, addHypothesis, runQueued, runWeekly, validateSpec, computeFeatures, tradeReturn, scoreIdea, matches, eventSignalDay,
-    formatResult, rollingExtreme, FEATURES, PASS, HOLDOUT_START,
+    formatResult, rollingExtreme, FEATURES, PASS, HOLDOUT_START, DERIVED_EVENTS,
     nwTStat, normCdf, bhQ, applyFdr, worstStretch, COST_PP, FDR_Q, evaluateSpecs, neighbours,
 };

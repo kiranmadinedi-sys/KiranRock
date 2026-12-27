@@ -20,6 +20,13 @@ describe('validateSpec', () => {
     ])('rejects %j', (spec, msg) => expect(() => lab.validateSpec(spec)).toThrow(msg));
 });
 
+test('insider_cluster is a data-derived event the lab accepts (2026-12-27)', () => {
+    expect(lab.DERIVED_EVENTS).toContain('insider_cluster');
+    expect(lab.validateSpec({ event: ['insider_cluster'], when: [['price', '>=', 5]], hold: 40 }))
+        .toEqual({ when: [['price', '>=', 5]], hold: 40, stopPct: null, event: ['insider_cluster'] });
+    expect(() => lab.validateSpec({ event: ['insider_party'], when: [] })).toThrow(/unknown event/);
+});
+
 test('matches needs every condition and treats missing features as no match', () => {
     const when = [['ret1', '>=', 4], ['rsi14', 'between', [50, 70]]];
     expect(lab.matches(when, { ret1: 5, rsi14: 60 })).toBe(true);

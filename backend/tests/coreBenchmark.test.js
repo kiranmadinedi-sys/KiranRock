@@ -6,6 +6,19 @@ const { accountBreakdown } = require('../src/services/coreHoldingsService');
 const snap = (day, positions, spy) => ({ day, positions, spy, value: Object.values(positions).reduce((s, p) => s + p.qty * p.px, 0) });
 
 describe('core vs SPY comparison', () => {
+    test('per-pick attribution: dollars vs the same dollars in SPY, new buys count from the next day (2026-12-27)', () => {
+        const c = compare([
+            snap('2026-11-16', { V: { qty: 1, px: 100 }, MSFT: { qty: 1, px: 100 } }, 100),
+            snap('2026-11-17', { V: { qty: 1, px: 110 }, MSFT: { qty: 1, px: 95 }, ANT: { qty: 1, px: 50 } }, 101),
+            snap('2026-11-18', { V: { qty: 1, px: 110 }, MSFT: { qty: 1, px: 95 }, ANT: { qty: 1, px: 60 } }, 101),
+        ], 0);
+        const by = Object.fromEntries(c.picks.map(p => [p.symbol, p]));
+        expect(by.V.excessUsd).toBeCloseTo(9, 5);      // +10% vs SPY +1% on $100
+        expect(by.MSFT.excessUsd).toBeCloseTo(-6, 5);  // −5% vs +1%
+        expect(by.ANT.days).toBe(1);                   // bought 11-17, counts from 11-18
+        expect(by.ANT.excessUsd).toBeCloseTo(10, 5);
+        expect(c.picks[0].symbol).toBe('ANT');         // sorted by dollars
+    });
     test('new buys are not counted as gains', () => {
         const c = compare([
             snap('2026-11-16', { SPY: { qty: 1, px: 100 } }, 100),

@@ -83,6 +83,9 @@ function maxDrawdown(levels) {
 function compare(snaps, rfPct = riskFreePct(), divs = {}) {
     let core = 1, spy = 1, tbill = 1, days = 0, dividendsUsd = 0, depositsUsd = 0;
     const coreLv = [1], spyLv = [1], series = [];
+    // Per-pick attribution (2026-12-27): each pick's dollars gained vs the same dollars in SPY that day,
+    // using the shares held at the start of the day (new buys start counting the next day).
+    const picks = {};
     // money-weighted check: SPY units bought with the same dollars on the same days
     let spyUnits = snaps[0]?.spy > 0 ? (snaps[0].value || 0) / snaps[0].spy : 0;
     for (let i = 1; i < snaps.length; i++) {
@@ -95,6 +98,15 @@ function compare(snaps, rfPct = riskFreePct(), divs = {}) {
             div += p.qty * divBetween(divs[sym], a.day, b.day);
         }
         const spyDiv = divBetween(divs.SPY, a.day, b.day);
+        for (const [sym, p] of Object.entries(a.positions || {})) {
+            const pb = b.positions?.[sym];
+            if (!pb || !(p.px > 0) || !(p.qty > 0)) continue;
+            const rSym = (pb.px + divBetween(divs[sym], a.day, b.day)) / p.px - 1;
+            const rSpy = (b.spy + spyDiv) / a.spy - 1;
+            const k = picks[sym] || (picks[sym] = { symbol: sym, days: 0, growth: 1, spyGrowth: 1, excessUsd: 0, from: a.day });
+            k.days++; k.growth *= 1 + rSym; k.spyGrowth *= 1 + rSpy;
+            k.excessUsd += p.qty * p.px * (rSym - rSpy);
+        }
         const rc = (b.value + div - flow) / a.value - 1;
         const rs = (b.spy + spyDiv) / a.spy - 1;
         const cal = Math.max(1, Math.round((new Date(b.day) - new Date(a.day)) / 86400000));
@@ -115,6 +127,11 @@ function compare(snaps, rfPct = riskFreePct(), divs = {}) {
         dividendsUsd: +dividendsUsd.toFixed(2), newMoneyUsd: +depositsUsd.toFixed(2),
         sameDepositsInSpy: last?.spy > 0 ? { coreUsd: +coreNowUsd.toFixed(2), spyUsd: +(spyUnits * last.spy).toFixed(2), diffUsd: +(coreNowUsd - spyUnits * last.spy).toFixed(2) } : null,
         series,
+        picks: Object.values(picks).map(k => ({
+            symbol: k.symbol, from: k.from, days: k.days,
+            returnPct: +((k.growth - 1) * 100).toFixed(2), spyPct: +((k.spyGrowth - 1) * 100).toFixed(2),
+            vsSpyPp: +((k.growth - k.spyGrowth) * 100).toFixed(2), excessUsd: +k.excessUsd.toFixed(2),
+        })).sort((x, y) => y.excessUsd - x.excessUsd),
     };
 }
 
@@ -143,6 +160,12 @@ async function weeklyReport(userId, status = null) {
         `Dividends received by core: $${c.dividendsUsd}${c.dividendsKnown ? '' : ' (dividend data unavailable this week — returns are price-only)'} · new money added: $${c.newMoneyUsd} (not counted as gains).`,
     ];
     if (c.sameDepositsInSpy) lines.push(`Same deposits into SPY on the same days would be worth $${c.sameDepositsInSpy.spyUsd} vs core $${c.sameDepositsInSpy.coreUsd} (${c.sameDepositsInSpy.diffUsd >= 0 ? '+' : ''}$${c.sameDepositsInSpy.diffUsd}).`);
+    if (c.picks?.length) {
+        const fmt = p => `${p.symbol} ${p.excessUsd >= 0 ? '+' : '−'}$${Math.abs(p.excessUsd).toFixed(0)} (${p.returnPct >= 0 ? '+' : ''}${p.returnPct}% vs SPY ${p.spyPct >= 0 ? '+' : ''}${p.spyPct}%, ${p.days}d)`;
+        lines.push(`Each pick vs the same dollars in SPY (while held): ${c.picks.map(fmt).join(' · ')}.`);
+        const ahead = c.picks.filter(p => p.excessUsd > 0).length;
+        lines.push(`${ahead} of ${c.picks.length} picks beat SPY so far. A few months of results can be luck either way — one big winner or loser can decide it.`);
+    }
     const b = status?.breakdown;
     if (b) lines.push(`Account: core ${b.core.pct}% · swing ${b.swing.pct}% · cash ${b.cash.pct}%${b.sweep.usd ? ` · sweep ${b.sweep.pct}%` : ''}.`);
     const conc = await query(`SELECT title FROM core_guidance_alerts WHERE user_id = $1 AND rule IN ('single_stock','concentration') AND created_at > NOW() - INTERVAL '14 days' ORDER BY created_at DESC`, [String(userId)]).catch(() => ({ rows: [] }));

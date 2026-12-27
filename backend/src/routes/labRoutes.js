@@ -125,12 +125,25 @@ router.get('/summary', async (req, res) => {
     ]);
     // Latest signal scorecard (2026-12-26, signalScorecardService). Table may not exist before its first run.
     const scorecardRows = await safe(query(`SELECT run_at, results FROM signal_scorecard ORDER BY id DESC LIMIT 1`), []);
+    // Score-part switches (2026-12-27, utils/scoreComponentSwitch) and their approval requests.
+    const scoreSwitches = await (async () => {
+        try {
+            const sw = require('../utils/scoreComponentSwitch');
+            const setting = await require('../services/platformSettingsService').get(sw.SETTING_KEY);
+            const paper = sw.resolve({ isPaper: true, userId: null, setting });
+            const live = sw.resolve({ isPaper: false, userId: req.user.id, setting });
+            const requests = await safe(query(`SELECT title, status, created_at, decided_at FROM approval_requests
+                WHERE kind = 'score_component' ORDER BY created_at DESC LIMIT 12`), []);
+            return { paper: paper ? sw.describe(paper) : 'shared score', live: live ? sw.describe(live) : 'shared score', requests };
+        } catch (_) { return null; }
+    })();
     const rvBy = new Map(rvRows.filter(r => r.n >= 15).map(r => [r.symbol, r.rv20]));
     const optionsLab = Object.fromEntries(optionsRuns.map(r => [r.kind, { at: r.created_at, ...r.result }]));
     res.json({ ideas, shadow: { daily: shadowDaily, byVerdict: shadowByVerdict, matrix: shadowMatrix },
                news: { types: newsTypes, range: newsRange[0] || {} }, spend: { daily: spendDaily, byService: spendByService, subscriptions: subs },
                iv: ivSummary(ivRows, rvBy), tips, optionsLab,
-               scorecard: scorecardRows[0] ? { at: scorecardRows[0].run_at, ...scorecardRows[0].results } : null });
+               scorecard: scorecardRows[0] ? { at: scorecardRows[0].run_at, ...scorecardRows[0].results } : null,
+               scoreSwitches });
 });
 
 module.exports = router;

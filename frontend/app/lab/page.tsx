@@ -135,7 +135,7 @@ export default function LabPage() {
                         <b>What happens every Saturday (Central time):</b>
                         <ul className="list-disc ml-5 mt-1 space-y-0.5">
                             <li>9 AM: checks which parts of the bot&apos;s stock score really predicted this week&apos;s moves</li>
-                            <li>9:30 AM: signal scorecard: AI layers, ORACLE and each buy gate, keep or switch off (<b>Signal scorecard</b> tab)</li>
+                            <li>9:30 AM: signal scorecard: AI layers, ORACLE and each buy gate, keep or switch off (<b>Signal scorecard</b> tab). Steady findings become approval requests (website popup + Telegram)</li>
                             <li>11 AM: Gemini (AI) reads the week&apos;s results and past Lab lessons, then writes new ideas</li>
                             <li>12 PM: every new idea is tested; results appear in the <b>Ideas</b> tab</li>
                         </ul>
@@ -518,6 +518,20 @@ export default function LabPage() {
                                 <h3 className="font-semibold text-slate-900 dark:text-white">Score components (weekly validation, {sc.components.window})</h3>
                                 <p className="mt-2 text-sm text-slate-700 dark:text-slate-300"><b>Counted in the score but hurting in both halves:</b> {sc.components.hurts.length ? sc.components.hurts.map((c: any) => `${c.component} ${pct(c.diff)}`).join(', ') : 'none'}</p>
                                 <p className="mt-1 text-sm text-slate-700 dark:text-slate-300"><b>Switched off but helping in both halves:</b> {sc.components.unscoredHelps.length ? sc.components.unscoredHelps.map((c: any) => `${c.component} ${pct(c.diff)}`).join(', ') : 'none'}</p>
+                            </div>
+                        )}
+
+                        {data.scoreSwitches && (
+                            <div className={card}>
+                                <h3 className="font-semibold text-slate-900 dark:text-white">Score switches in use</h3>
+                                <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">When a part hurts (or an unscored part helps) in 3 of the last 4 Saturday checks, an approval request is filed: paper first, your live account after 28 days on paper. Every part keeps being measured; if the evidence reverses, an undo request follows.</p>
+                                <p className="text-sm text-slate-700 dark:text-slate-300"><b>Paper accounts:</b> {data.scoreSwitches.paper}</p>
+                                <p className="mt-1 text-sm text-slate-700 dark:text-slate-300"><b>Your live account:</b> {data.scoreSwitches.live}</p>
+                                {(data.scoreSwitches.requests || []).length > 0 && (
+                                    <ul className="mt-2 text-sm text-slate-700 dark:text-slate-300 list-disc pl-5">
+                                        {data.scoreSwitches.requests.map((r: any, i: number) => <li key={i}>{r.title}: <b>{r.status}</b> ({day(r.created_at)})</li>)}
+                                    </ul>
+                                )}
                             </div>
                         )}
                     </div>

@@ -14,6 +14,8 @@
  *   blocked_setups   — payload { setups: [...] }: setup families the swing bot stops entering
  *   scan_rotation    — payload { enabled, keepTop? }: rotate the live entry scan through all candidates
  *   platform_setting — payload { key, value }: platform-wide switch (platformSettingsService)
+ *   score_component  — payload { component, action: 'off'|'on'|'restore', scope: 'paper'|'live', userId? }:
+ *                      one score part for paper accounts or one live account (componentProposalService)
  */
 const { query } = require('../config/database');
 const { logger } = require('../utils/logger');
@@ -120,6 +122,10 @@ const HANDLERS = {
                 : 'ATLAS penalties are scored again.';
         }
         return `${payload.key} is now ${JSON.stringify(payload.value)}.`;
+    },
+    // 2026-12-27: proposals from the weekly score-component check (componentProposalService).
+    async score_component(userId, payload) {
+        return require('./componentProposalService').applySwitch(payload, `approved by ${userId}`);
     },
     async core_enable(userId, payload) {
         const core = require('./coreHoldingsService');

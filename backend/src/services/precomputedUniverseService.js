@@ -201,13 +201,13 @@ function _toCandidate(row, oversoldScore) {
  * highest oversold scores rather than the highest AI scores. `onPool` receives the
  * whole pool (in the default AI-score order) so both orderings can be logged.
  */
-async function loadCandidates({ minScore = 85, limit = 120, rankBy = 'score', onPool = null, removeLearned = false } = {}) {
-    // removeLearned (paper accounts, utils/learnedScoreSwitch): judge and rank on the nightly score
-    // without the SAGE + LOCAL_BRAIN points. Those points are at most ±9, so read 9 lower, recompute, refilter.
-    const _ls = removeLearned ? require('../utils/learnedScoreSwitch') : null;
-    const _floor = _ls ? minScore - _ls.MAX_LEARNED_POINTS : minScore;
+async function loadCandidates({ minScore = 85, limit = 120, rankBy = 'score', onPool = null, scoreAdj = null } = {}) {
+    // scoreAdj (utils/scoreComponentSwitch): judge and rank on the nightly score as this account sees it
+    // (some parts off / unscored parts on). Read below the floor, recompute from the scoring log, refilter.
+    const _ls = scoreAdj ? require('../utils/scoreComponentSwitch') : null;
+    const _floor = _ls ? minScore - _ls.MAX_SWITCH_POINTS : minScore;
     const _adj = (row, log) => _ls
-        ? _ls.scoreWithout({ aiScore: parseFloat(row.ai_score), rawAiScore: row.raw_ai_score ?? undefined, scoringLog: log || [] })
+        ? _ls.scoreFor({ aiScore: parseFloat(row.ai_score), rawAiScore: row.raw_ai_score ?? undefined, scoringLog: log || [] }, scoreAdj)
         : parseFloat(row.ai_score);
     if (rankBy && rankBy !== 'score' && rankBy !== 'control') {
         const exp = require('./selectionExperimentService');

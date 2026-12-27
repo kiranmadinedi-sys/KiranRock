@@ -7,11 +7,17 @@
  * Keys:
  *   atlas_penalties_scored — boolean, default true. false = ATLAS's negative points are
  *     logged but no longer subtracted (its bonuses have been unscored since 2026-10-17).
+ *   score_component_switches — { paper: {off: [{component, since}], on: [...]}, users: { <userId>: {off, on} } }
+ *     (2026-12-27): score parts an account judges without (off) or with an unscored part put back (on).
+ *     Read by utils/scoreComponentSwitch; written by approvalService kind `score_component`.
  */
 const { query } = require('../config/database');
 const { logger } = require('../utils/logger');
 
-const DEFAULTS = { atlas_penalties_scored: true };
+const DEFAULTS = {
+    atlas_penalties_scored: true,
+    score_component_switches: { paper: { off: [], on: [] }, users: {} },
+};
 const CACHE_MS = 60 * 1000;
 const _cache = new Map();
 

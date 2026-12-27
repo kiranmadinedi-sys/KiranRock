@@ -1824,6 +1824,9 @@ async function runWeeklySignalScorecard() {
         const done = await query(`SELECT 1 FROM signal_scorecard WHERE (run_at AT TIME ZONE 'America/New_York')::date = $1::date LIMIT 1`, [etDate]).catch(() => ({ rows: [] }));
         if (done.rows.length) return;
         await require('./signalScorecardService').runWeeklyReport();
+        // Steady findings from the score-component check become approval requests (never auto-applied).
+        await require('./componentProposalService').runWeekly()
+            .catch(e => console.error('[ComponentProposals] Failed (non-blocking):', e.message));
     } catch (err) {
         console.error('[SignalScorecard] Error:', err.message);
     }

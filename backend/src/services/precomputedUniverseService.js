@@ -201,13 +201,21 @@ function _toCandidate(row, oversoldScore) {
  * highest oversold scores rather than the highest AI scores. `onPool` receives the
  * whole pool (in the default AI-score order) so both orderings can be logged.
  */
-async function loadCandidates({ minScore = 85, limit = 120, rankBy = 'score', onPool = null } = {}) {
+async function loadCandidates({ minScore = 85, limit = 120, rankBy = 'score', onPool = null, removeLearned = false } = {}) {
+    // removeLearned (paper accounts, utils/learnedScoreSwitch): judge and rank on the nightly score
+    // without the SAGE + LOCAL_BRAIN points. Those points are at most ±9, so read 9 lower, recompute, refilter.
+    const _ls = removeLearned ? require('../utils/learnedScoreSwitch') : null;
+    const _floor = _ls ? minScore - _ls.MAX_LEARNED_POINTS : minScore;
+    const _adj = (row, log) => _ls
+        ? _ls.scoreWithout({ aiScore: parseFloat(row.ai_score), rawAiScore: row.raw_ai_score ?? undefined, scoringLog: log || [] })
+        : parseFloat(row.ai_score);
     if (rankBy && rankBy !== 'score' && rankBy !== 'control') {
         const exp = require('./selectionExperimentService');
         const res = await query(
             `SELECT symbol, ai_score, recommendation, setup_family, sector, market_cap,
                     analysis_date::text AS scan_date, metadata->'scoringLog' AS scoring_log,
-                    (metadata->>'rsi')::float AS rsi, (metadata->>'price')::float AS price
+                    (metadata->>'rsi')::float AS rsi, (metadata->>'price')::float AS price,
+                    (metadata->>'rawAiScore')::float AS raw_ai_score
              FROM daily_universe_analysis
              WHERE analysis_date = ${LATEST_DATE_SQL}
                AND passed_prescreen = true
@@ -215,12 +223,13 @@ async function loadCandidates({ minScore = 85, limit = 120, rankBy = 'score', on
                ${JUMP_GUARD_SQL}
                ${STALE_GUARD_SQL}
              ORDER BY ai_score DESC, md5(symbol || analysis_date::text) ASC`,
-            [minScore]
+            [_floor]
         );
-        const kept = await _dropHypeGaps(res.rows, res.rows[0]?.scan_date);
+        const kept = (await _dropHypeGaps(res.rows, res.rows[0]?.scan_date))
+            .filter(row => _adj(row, row.scoring_log) >= minScore);
         const pool = kept.map(row => ({
             row, symbol: row.symbol, scanDate: row.scan_date,
-            aiScore: parseFloat(row.ai_score), oversoldScore: exp.oversoldScore(row.scoring_log),
+            aiScore: _adj(row, row.scoring_log), oversoldScore: exp.oversoldScore(row.scoring_log),
             steadyTrend: exp.isSteadyTrend({ scoringLog: row.scoring_log, rsi: row.rsi, price: row.price }),
             scoringLog: row.scoring_log, sector: row.sector || 'Unknown', rsi: row.rsi, price: row.price,
         }));
@@ -251,7 +260,7 @@ async function loadCandidates({ minScore = 85, limit = 120, rankBy = 'score', on
     // LIMIT, same cost) — only which of several equally-scored candidates a tie resolves to.
     const res = await query(
         `SELECT symbol, ai_score, recommendation, setup_family, sector, market_cap, metadata,
-                analysis_date::text AS scan_date
+                analysis_date::text AS scan_date, md5(symbol || analysis_date::text) AS tie
          FROM daily_universe_analysis
          WHERE analysis_date = ${LATEST_DATE_SQL}
            AND passed_prescreen = true
@@ -259,11 +268,21 @@ async function loadCandidates({ minScore = 85, limit = 120, rankBy = 'score', on
            ${JUMP_GUARD_SQL}
            ${STALE_GUARD_SQL}
          ORDER BY ai_score DESC, md5(symbol || analysis_date::text) ASC
-         LIMIT $2`,
-        [minScore, limit + 15]
+         ${_ls ? '' : 'LIMIT $2'}`,
+        _ls ? [_floor] : [minScore, limit + 15]
     );
 
-    const kept = await _dropHypeGaps(res.rows, res.rows[0]?.scan_date);
+    let rows = res.rows;
+    if (_ls) {
+        // Re-rank on the score without the learned points (same hash tie-break as the SQL).
+        rows = rows
+            .map(row => ({ row, s: _adj({ ...row, raw_ai_score: row.metadata?.rawAiScore }, row.metadata?.scoringLog) }))
+            .filter(x => x.s >= minScore)
+            .sort((a, b) => (b.s - a.s) || (String(a.row.tie) < String(b.row.tie) ? -1 : String(a.row.tie) > String(b.row.tie) ? 1 : 0))
+            .slice(0, limit + 15)
+            .map(x => ({ ...x.row, ai_score: x.s }));
+    }
+    const kept = await _dropHypeGaps(rows, rows[0]?.scan_date);
     return kept.slice(0, limit).map(row => _toCandidate(row));
 }
 

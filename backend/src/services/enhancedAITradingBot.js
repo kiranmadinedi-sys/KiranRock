@@ -63,6 +63,7 @@ const oracleService             = require('./oracleService');
 const visionService             = require('./visionService');
 const agentHealth               = require('./agentHealthService');
 const localBrain                = require('./localBrainService');
+const learnedScoreSwitch        = require('../utils/learnedScoreSwitch');
 const evolveService             = require('./evolveService');
 const globalSentimentService    = require('./globalSentimentService');
 const platformSettings          = require('./platformSettingsService');
@@ -2299,6 +2300,9 @@ async function analyzeStockWithAI(symbol, vixLevel, yahooFinanceInstance = null,
             scoringLog.push(`VISION: ${visionSignal.scoreAdj >= 0 ? '+' : ''}${visionSignal.scoreAdj} (${visionSignal.direction}/${visionSignal.confidence})`);
         }
 
+        // Points from the two parts that learn from our own trades, returned as learnedAdj so an
+        // account with learnedScoreSwitch on can take them back out (paper only, 2026-12-27).
+        let _learnedSage = 0, _learnedBrain = 0;
         // 20. SAGE Learned Adjustments (±5) — ORACLE self-improvement from validated trade history
         // Compute setupFamily inline here so SAGE can use it before the main const declaration below
         {
@@ -2309,6 +2313,7 @@ async function analyzeStockWithAI(symbol, vixLevel, yahooFinanceInstance = null,
             });
             const sageAdj = sageService.applySageAdj(_sf, sector, oraclePattern.pattern);
             if (sageAdj !== 0) {
+                _learnedSage = sageAdj;
                 aiScore += sageAdj;
                 scoringLog.push(`SAGE: ${sageAdj >= 0 ? '+' : ''}${sageAdj} (learned adj for ${_sf}/${sector})`);
             }
@@ -2327,6 +2332,7 @@ async function analyzeStockWithAI(symbol, vixLevel, yahooFinanceInstance = null,
             });
             _stepTimes.localBrainMs = Date.now() - _tBrainStart;
             if (brainResult.boost !== 0) {
+                _learnedBrain = brainResult.boost;
                 aiScore += brainResult.boost;
                 scoringLog.push(`LOCAL_BRAIN: ${brainResult.boost >= 0 ? '+' : ''}${brainResult.boost} (${brainResult.reason})`);
             }
@@ -2662,6 +2668,7 @@ async function analyzeStockWithAI(symbol, vixLevel, yahooFinanceInstance = null,
             volumeRatio: volumeRatio.toFixed(2),        // paced — see the Volume score above
             rawVolumeRatio: rawVolumeRatio.toFixed(2),
             rawAiScore,
+            learnedAdj: { sage: _learnedSage, brain: _learnedBrain },
             marketCap,
             realMarketCap,
             sector,
@@ -2814,6 +2821,9 @@ async function scanMarketForOpportunities(userId, limit = 50, overrideMinScore =
     ]);
     const riskConfig = await getUserRiskConfig(userId);
     const minBuyScore = overrideMinScore !== null ? overrideMinScore : riskConfig.minBuyScore;
+    // Paper accounts take the SAGE + LOCAL_BRAIN points back out (see utils/learnedScoreSwitch).
+    const _learnedOff = await learnedScoreSwitch.isOffFor(userId).catch(() => false);
+    if (_learnedOff) logger.info('[LearnedScoreOff] SAGE + LOCAL_BRAIN points removed for this account', { userId });
 
     // Score calibration — runs once per day as a background suggestion, never auto-applies.
     // The calibrator reads closed trade history and sends a Telegram suggestion when the
@@ -2842,6 +2852,7 @@ async function scanMarketForOpportunities(userId, limit = 50, overrideMinScore =
             const precomputedList = await precomputedUniverseService.loadCandidates({
                 ...(_selectionMethod !== 'control' ? { rankBy: _selectionMethod } : {}),
                 minScore: Math.max(80, minBuyScore - 5), // quality floor: ≥80 removes noise while keeping stocks that gap up intraday
+                removeLearned: _learnedOff,
                 // Cut from 120 — each candidate re-runs the full live PULSE+ORACLE pipeline,
                 // and with Gemini's free-tier quota exhausted almost immediately every real
                 // scan, that means 5-15s of genuine local-Ollama-LLM inference PER candidate,
@@ -2973,7 +2984,8 @@ async function scanMarketForOpportunities(userId, limit = 50, overrideMinScore =
 
         results.forEach((result, index) => {
             if (result.status === 'fulfilled' && result.value) {
-                const analysis = result.value;
+                // Copy, never mutate: result.value is shared with other accounts via the analysis cache.
+                const analysis = _learnedOff ? learnedScoreSwitch.applyTo(result.value) : result.value;
                 const stockInfo = batch[index];
                 const enriched = {
                     ...analysis,
@@ -5758,7 +5770,9 @@ async function manageExistingPositions(userId) {
                                 userId, symbol: holding.symbol
                             });
                         } else if (_reAnalysis && typeof _reAnalysis.aiScore === 'number') {
-                            decayScore = _reAnalysis.aiScore;
+                            decayScore = (await learnedScoreSwitch.isOffFor(userId).catch(() => false))
+                                ? learnedScoreSwitch.scoreWithout(_reAnalysis)
+                                : _reAnalysis.aiScore;
                             lowScoreStreak = decayScore < 65 ? lowScoreStreak + 1 : 0;
                             await holdingsDb.updateRescoreState(userId, holding.symbol, decayScore, lowScoreStreak);
                             // Durable history alongside the latest-value/streak fields above — holdings

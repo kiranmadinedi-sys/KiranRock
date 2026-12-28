@@ -173,15 +173,14 @@ async function scanOptionsOpportunities(scanTime) {
         }
 
         // 2. User holdings and watchlists (always include — users own these)
-        const users = await userService.getAllUsers();
-        for (const user of users) {
-            if (user.portfolio) {
-                user.portfolio.forEach(holding => symbolsSet.add(holding.symbol));
-            }
-            if (user.watchlist) {
-                user.watchlist.forEach(symbol => symbolsSet.add(symbol));
-            }
-        }
+        // (2026-12-28) userService has no getAllUsers and user rows carry no
+        // portfolio/watchlist, so this line threw and no scan ever finished.
+        // Read the symbols straight from the tables instead.
+        const held = await query(
+            `SELECT symbol FROM holdings WHERE quantity > 0
+             UNION SELECT symbol FROM watchlist`
+        ).catch(() => ({ rows: [] }));
+        held.rows.forEach(r => r.symbol && symbolsSet.add(String(r.symbol).toUpperCase()));
 
         const symbols = Array.from(symbolsSet);
         console.log(`[Options Scheduler] Scanning ${symbols.length} symbols (HERMES + user portfolios)`);

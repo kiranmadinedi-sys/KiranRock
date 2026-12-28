@@ -130,8 +130,15 @@ async function startWorker(options = {}) {
     console.log('\n🕕 Starting IST Pre-Market Pipeline Scheduler...');
     istPipeline.startISTPipelineScheduler();
 
-    console.log('\n📈 Starting Options Scanner...');
-    optionsScheduler.startOptionsScheduler();
+    // Old options ALERT scanner (not the options bots): it never completed a scan
+    // (broken user lookup) and all its data comes from Yahoo, which blocks us.
+    // Nothing on the site reads its alerts. Off unless OPTIONS_ALERT_SCANNER=1 (2026-12-28).
+    if (process.env.OPTIONS_ALERT_SCANNER === '1') {
+        console.log('\n📈 Starting Options Scanner...');
+        optionsScheduler.startOptionsScheduler();
+    } else {
+        console.log('\n📈 Old options alert scanner off (set OPTIONS_ALERT_SCANNER=1 to run it)');
+    }
 
     console.log('\n⚡ Starting Autonomous Options Trading Bot...');
     optionsBotScheduler.startOptionsScheduler();

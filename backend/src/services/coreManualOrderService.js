@@ -235,7 +235,6 @@ async function ensureTables() {
             created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             ended_at    TIMESTAMPTZ
         )`);
-    await query(`CREATE UNIQUE INDEX IF NOT EXISTS core_standing_one_active ON core_standing_orders (user_id, symbol) WHERE status = 'active'`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS parent_id INT`);
     await query(`ALTER TABLE core_manual_orders ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ`); // when 'submitting' began (crash recovery)
     // Whole-share orders held at Alpaca (2026-12-25): tif 'gtc' rows sit outside the one-order-per-stock-per-day rule.

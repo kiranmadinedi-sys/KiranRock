@@ -1125,6 +1125,20 @@ const alpacaBroker = (() => {
     // just reported as "held" rather than "open" (found 2026-07-21, RXO).
     const TERMINAL_ORDER_STATUSES = new Set(['filled', 'canceled', 'expired', 'rejected', 'replaced', 'done_for_day']);
 
+    // 2026-12-28: several jobs (stop sweep, reconcile, trading cycle) ask for open orders in
+    // the same second at :00/:30 and right after a restart; Alpaca answers 429 for a moment.
+    // Wait and ask again (up to 2 retries) instead of failing the caller's check.
+    const _is429 = (e) => /status code 429|too many requests/i.test(String(e?.message || '')) || e?.response?.status === 429 || e?.statusCode === 429;
+    async function _getOrdersRetry429(client, params) {
+        for (let attempt = 0; ; attempt++) {
+            try { return await client.getOrders(params); }
+            catch (e) {
+                if (!_is429(e) || attempt >= 2) throw e;
+                await new Promise(r => setTimeout(r, 1500 * (attempt + 1) + Math.floor(Math.random() * 500)));
+            }
+        }
+    }
+
     async function getOpenOrders(userId, symbol) {
         try {
             const { client } = await getClientForUser(userId);
@@ -1141,7 +1155,7 @@ const alpacaBroker = (() => {
             // on an old-enough order.
             if (symbol) {
                 const sym = symbol.toUpperCase();
-                const bySymbol = await client.getOrders({ status: 'all', limit: 500, symbols: sym });
+                const bySymbol = await _getOrdersRetry429(client, { status: 'all', limit: 500, symbols: sym });
                 return (bySymbol || []).filter(o => !TERMINAL_ORDER_STATUSES.has(o.status));
             }
             // No symbol given (full-portfolio stop-repair scan) — can't filter server-side
@@ -1150,7 +1164,7 @@ const alpacaBroker = (() => {
             // ALL symbols between scans would still hit the same truncation. True fix would
             // be cursor-based pagination (`until`/`after`); not done here since 500 covers
             // several weeks at this account's current order volume.
-            const all = await client.getOrders({ status: 'all', limit: 500 });
+            const all = await _getOrdersRetry429(client, { status: 'all', limit: 500 });
             return (all || []).filter(o => !TERMINAL_ORDER_STATUSES.has(o.status));
         } catch (err) {
             // 2026-09-30: was `return []` here -- indistinguishable from "confirmed no open

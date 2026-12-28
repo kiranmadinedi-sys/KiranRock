@@ -620,6 +620,23 @@ function getGateStats(userId) {
 // any actual gate/scoring/execution decision.
 const SHADOW_TRADE_MIN_SCORE = 65;
 
+// Broker-rejected buys (2026-12-28, BEPC): Alpaca marked BEPC inactive/not
+// tradable, the first buy got a 422, and every later cycle picked it again and
+// hit the duplicate-order block — ~30 wasted attempts on the live account.
+// After a broker rejection the symbol is skipped for that account for the rest
+// of the trading day (ET). In memory only: a restart clears it, which is fine.
+const _brokerRejectedBuys = new Map(); // `${userId}:${SYMBOL}` -> ET date
+function _etDay() { return new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' }); }
+function _isBrokerRejection(msg) {
+    return /status code 4(03|22)|Duplicate order blocked|not tradable|not active|asset .* (is )?not/i.test(String(msg || ''));
+}
+function _markBrokerRejected(userId, symbol) {
+    _brokerRejectedBuys.set(`${userId}:${String(symbol).toUpperCase()}`, _etDay());
+}
+function _wasBrokerRejectedToday(userId, symbol) {
+    return _brokerRejectedBuys.get(`${userId}:${String(symbol).toUpperCase()}`) === _etDay();
+}
+
 function _recordRejection(opportunity, userId, reason, detail) {
     const symbol = opportunity.symbol;
     const today  = new Date().toISOString().slice(0, 10);
@@ -4238,6 +4255,11 @@ async function executeAutonomousTrading(userId) {
                 continue;
             }
 
+            if (_wasBrokerRejectedToday(userId, opportunity.symbol)) {
+                _recordRejection(opportunity, userId, 'broker_rejected_today', 'broker refused an earlier buy today');
+                continue;
+            }
+
             // Open-order guard: block if Alpaca already has a pending order for this symbol.
             // Prevents the order-storm bug where partial fills + cycle-changing aiScore keys
             // bypassed idempotency and submitted hundreds of redundant orders per symbol.
@@ -5231,6 +5253,13 @@ async function executeAutonomousTrading(userId) {
                         symbol: opportunity.symbol, 
                         error: error.message 
                     });
+                    if (_isBrokerRejection(error.message)) {
+                        _markBrokerRejected(userId, opportunity.symbol);
+                        logger.warn('[BrokerReject] Skipping this symbol for the rest of the day', {
+                            userId, symbol: opportunity.symbol,
+                            brokerSays: error.response?.data?.message || error.message
+                        });
+                    }
                 }
             }
         }

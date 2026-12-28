@@ -111,6 +111,13 @@ const getFundamentals = async (symbol, options = {}) => {
             console.warn(`Polygon fundamentals failed for ${symbol}, falling back to Yahoo: ${polyErr.message}`);
         }
 
+        // Yahoo fallback (2026-12-28): 0 successes and ~150 failures a day (429 / crumb), each
+        // with a full stack trace. When Polygon has nothing, return the neutral fallback instead.
+        // YAHOO_FUNDAMENTALS=1 restores the Yahoo call.
+        if (process.env.YAHOO_FUNDAMENTALS !== '1') {
+            return { ...buildFallbackFundamentals(symbol), meta: { source: 'fallback-no-polygon-data' } };
+        }
+
         // Apply rate limiting before each request; use yfClient.quoteSummary (with retry + cache)
         const quoteSummary = await rateLimiter.execute(async () => {
             return await yfClient.quoteSummary(symbol, {
@@ -183,7 +190,6 @@ const getFundamentals = async (symbol, options = {}) => {
         };
     } catch (error) {
         console.error(`Error fetching fundamentals for ${symbol}:`, error.message);
-        console.error('Full error:', error);
 
         return buildFallbackFundamentals(symbol);
     }

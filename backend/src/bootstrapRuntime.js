@@ -56,7 +56,12 @@ async function _throttleYahoo() {
     proto.quoteSummary    = throttled(originalQuoteSummary);
     proto.options         = throttled(originalOptions);
     proto.screener        = throttled(originalScreener);
-    proto.trendingSymbols = throttled(originalTrending);
+    // Yahoo trending (2026-12-28): 0 successes in weeks (429 / crumb failures), ~80 error lines a
+    // day. Answer "nothing trending" without calling Yahoo; every caller already handles an
+    // empty list. YAHOO_TRENDING=1 restores the real call.
+    proto.trendingSymbols = process.env.YAHOO_TRENDING === '1'
+        ? throttled(originalTrending)
+        : async function() { return { count: 0, quotes: [], jobTimestamp: Date.now(), startInterval: 0 }; };
     proto.search          = throttled(originalSearch);
     proto.historical      = throttled(originalHistorical);
 

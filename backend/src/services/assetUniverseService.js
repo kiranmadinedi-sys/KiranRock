@@ -67,6 +67,9 @@ function alpacaRequest(path, timeoutMs = 30000) {
 
 // ── Master asset refresh (nightly ~8 PM ET) ──────────────────────────────────
 
+// A normal answer has ~12,700 major-exchange stocks; anything far below that is treated as partial.
+const MIN_FULL_REFRESH = 8000;
+
 async function fetchAlpacaAssets() {
     const assets = await alpacaRequest('/v2/assets?status=active&asset_class=us_equity');
     if (!Array.isArray(assets)) {
@@ -103,6 +106,7 @@ async function refreshMasterAssets() {
         afterFilter: valid.length
     });
 
+    const runStart = (await query('SELECT NOW() AS t')).rows[0].t;
     let upserted = 0;
     const batchSize = 100;
     for (let i = 0; i < valid.length; i += batchSize) {
@@ -138,8 +142,29 @@ async function refreshMasterAssets() {
         upserted += batch.length;
     }
 
-    logger.info('[AssetUniverse] Master refresh complete', { upserted });
-    return { upserted, total: assets.length };
+    // Retire rows Alpaca no longer lists (2026-12-28). The refresh only asks for ACTIVE assets,
+    // so a delisted/acquired stock simply stopped appearing and kept its old 'active' row:
+    // BEPC (inactive at Alpaca) scored 100 and the live account tried to buy it ~30 times;
+    // the 12-24 scan held 63 such symbols, 6 of them 80+. Only after a full-size answer, so a
+    // short or partial response can't retire the whole table.
+    let retired = 0;
+    if (valid.length >= MIN_FULL_REFRESH) {
+        const r = await query(
+            `UPDATE asset_universe SET status = 'inactive', tradable = false
+             WHERE status = 'active' AND last_refreshed_at < $1
+             RETURNING symbol`, [runStart]);
+        retired = r.rows.length;
+        if (retired > 0) {
+            logger.info('[AssetUniverse] Retired symbols Alpaca no longer lists as active', {
+                retired, sample: r.rows.slice(0, 20).map(x => x.symbol).join(',')
+            });
+        }
+    } else {
+        logger.warn('[AssetUniverse] Answer smaller than expected — not retiring any symbols', { valid: valid.length, min: MIN_FULL_REFRESH });
+    }
+
+    logger.info('[AssetUniverse] Master refresh complete', { upserted, retired });
+    return { upserted, retired, total: assets.length };
 }
 
 // ── Daily analysis universe (nightly + premarket) ────────────────────────────

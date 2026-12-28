@@ -1657,6 +1657,8 @@ const SKIP_REASONS = Object.freeze({
     // 2026-12-26: no new daily bar for 7+ days vs the newest bar in the table — delisted,
     // acquired or halted. Set by the nightly scan before analysis (KVUE scored 94 on frozen bars).
     STALE_PRICE_DATA:    'STALE_PRICE_DATA',
+    // 2026-12-28: Alpaca lists the stock as inactive/not tradable. Set by the nightly scan.
+    NOT_TRADABLE:        'NOT_TRADABLE',
 });
 
 // Coarse family per code, for a daily rollup ("why did we miss N candidates today":
@@ -1674,6 +1676,7 @@ const SKIP_REASON_FAMILIES = Object.freeze({
     [SKIP_REASONS.INTERNAL_ERROR]:       'SYSTEM',
     // Not DATA: dead tickers are expected every night and must not trip the error-rate alert.
     [SKIP_REASONS.STALE_PRICE_DATA]:     'UNIVERSE',
+    [SKIP_REASONS.NOT_TRADABLE]:         'UNIVERSE',
 });
 function getSkipReasonFamily(code) {
     return SKIP_REASON_FAMILIES[code] || 'RELIABILITY';

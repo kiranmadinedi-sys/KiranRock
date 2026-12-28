@@ -599,6 +599,26 @@ async function runNightlyUniverseScan(opts = {}) {
             console.warn('[NightlyScan] Stale-ticker guard unavailable, scanning without it:', e.message);
         }
 
+        // Untradable guard (2026-12-28): Alpaca's asset list says the stock can't be traded
+        // (inactive/delisted/acquired). BEPC scored 100 while inactive; the 12-24 scan held 63 such
+        // symbols, 6 of them 80+. Symbols missing from the list are kept (no evidence either way).
+        try {
+            const r = await query(
+                `SELECT symbol FROM asset_universe
+                 WHERE symbol = ANY($1::text[]) AND NOT (tradable AND status = 'active')`, [symbols]);
+            if (r.rows.length > 0) {
+                const dead = new Set(r.rows.map(x => x.symbol));
+                for (const sym of dead) {
+                    await _upsert(sym, today, null, false, 'not tradable at Alpaca (inactive, delisted or acquired)',
+                        { code: SKIP_REASONS.NOT_TRADABLE, detail: 'Alpaca asset inactive or not tradable' }).catch(() => {});
+                }
+                symbols = symbols.filter(s => !dead.has(s));
+                console.log(`[NightlyScan] Untradable guard: skipped ${dead.size} symbols Alpaca no longer trades`);
+            }
+        } catch (e) {
+            console.warn('[NightlyScan] Untradable guard unavailable, scanning without it:', e.message);
+        }
+
         // Wrap as minimal objects so the rest of the loop only needs symbol strings
         const universe = symbols.map(sym => ({ symbol: sym }));
 

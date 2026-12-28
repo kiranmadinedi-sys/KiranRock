@@ -4267,7 +4267,16 @@ async function executeAutonomousTrading(userId) {
             // Prevents the order-storm bug where partial fills + cycle-changing aiScore keys
             // bypassed idempotency and submitted hundreds of redundant orders per symbol.
             {
-                const openOrders = await brokerService.getOpenOrders(userId, opportunity.symbol).catch(() => []);
+                // Fail CLOSED (2026-12-28, owner approved): a failed lookup used to read as "no open
+                // orders" and the buy went ahead unconfirmed. Now the stock waits for the next cycle.
+                const openOrders = await brokerService.getOpenOrders(userId, opportunity.symbol).catch(() => null);
+                if (openOrders === null) {
+                    logger.warn('[OpenOrderGuard] Could not confirm open orders — skipping this cycle', {
+                        userId, symbol: opportunity.symbol
+                    });
+                    _recordRejection(opportunity, userId, 'open_order_check_failed', 'broker did not answer');
+                    continue;
+                }
                 if (openOrders.length > 0) {
                     logger.info('[OpenOrderGuard] Skipping — open order already pending on broker', {
                         userId, symbol: opportunity.symbol, orderId: openOrders[0].id

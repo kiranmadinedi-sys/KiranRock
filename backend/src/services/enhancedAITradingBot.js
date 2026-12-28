@@ -1337,7 +1337,7 @@ async function getVixLevel() {
     try {
         const quote = await dataProvider.getQuote('^VIX');
         const vixLevel = quote.price || 20;
-        logger.info('VIX level fetched', { vixLevel, provider: dataProvider.providerKey, ...(quote.delayed ? { closeOf: quote.asOf } : {}) });
+        logger.info('VIX level fetched', { vixLevel, provider: dataProvider.providerKey, ...(quote.delayed ? { closeOf: quote.asOf } : {}), ...(quote.estimated ? { estimatedFromVixy: true, closeOf: quote.asOf, close: quote.closePrice } : {}) });
         return vixLevel;
     } catch (error) {
         // 20 = no score bonus or penalty, same default as marketRegimeService. Was 15, which

@@ -89,6 +89,7 @@ function _invalidateCaches() {
 }
 
 // ── Telegram broadcast ────────────────────────────────────────────────────────
+let _lastEstimated = false; // VIX read was the FRED close moved by VIXY (no live VIX feed)
 async function _broadcast(vix, prevVix, pctChange, levelName) {
     try {
         const users = await _users().getUsersWithAITradingEnabled();
@@ -111,6 +112,7 @@ async function _broadcast(vix, prevVix, pctChange, levelName) {
                 ? '🟠 *HIGH — position sizing reduced, elevated caution*'
                 : '🟡 *ELEVATED — scores penalised, monitor closely*',
             '',
+            ...(_lastEstimated ? ['_VIX estimated from VIXY (live VIX feed unavailable)._'] : []),
             '_Market regime + ATLAS recalculating now._',
         ].join('\n');
 
@@ -131,6 +133,7 @@ async function checkVix() {
         // Yesterday's close (FRED fallback) says nothing about a spike happening now; its
         // once-a-day step would read as one. Levels still apply via getVixLevel/regime.
         if (raw.delayed) return;
+        _lastEstimated = !!raw.estimated;
     } catch (err) {
         logger.warn('[VIXMonitor] VIX fetch failed', { error: err.message });
         return;

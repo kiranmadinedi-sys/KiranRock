@@ -753,6 +753,29 @@ async function _getVixFromFRED(now = Date.now()) {
     }
 }
 
+// ── VIX source 5: the FRED close moved by VIXY since that close (2026-12-28) ─────
+// The FRED close is a day old (two after a holiday), so a spike during the day went unseen.
+// VIXY (VIX futures ETF, live on Alpaca) tracks VIX's daily moves: 2023-01..2026-12, 998 days,
+// log VIX move = 1.69 × log VIXY move, correlation 0.92. Adjusting the close this way halved
+// the error (median 0.64 → 0.28 points) and caught 18 of the 20 days VIX crossed above 25.
+// Used only to be MORE careful: the bot gets max(close, estimate), never a lower VIX.
+// Owner approved 2026-12-28.
+const VIXY_TO_VIX = 1.69;
+let _vixyBase = null; // { asOf, close } — VIXY's close on the FRED close's date
+const _etDayOf = (t) => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+async function _vixyAdjust(close) {
+    if (!_vixyBase || _vixyBase.asOf !== close.asOf) {
+        const bars = await alpacaProvider.getBars('VIXY', '1d', 20);
+        const bar = (bars || []).find(b => _etDayOf(b.time) === close.asOf);
+        if (!bar || !(bar.close > 0)) return null;
+        _vixyBase = { asOf: close.asOf, close: bar.close };
+    }
+    const q = await alpacaProvider.getQuote('VIXY');
+    if (!(q?.price > 0)) return null;
+    const est = close.price * Math.exp(VIXY_TO_VIX * Math.log(q.price / _vixyBase.close));
+    return Number.isFinite(est) ? { est: Math.round(est * 100) / 100, vixy: q.price, vixyBase: _vixyBase.close } : null;
+}
+
 const _rejectAfter = (promise, ms, label) => {
     let t;
     return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${label} timeout after ${ms}ms`)), ms); })])
@@ -797,12 +820,23 @@ async function getIndexQuote(symbol) {
         return data;
     } catch (err) {
         // A live VIX from the last 4h beats yesterday's close; anything older does not.
-        const recentLive = cached && !cached.data.delayed && now - cached.ts < 4 * 60 * 60 * 1000;
+        const recentLive = cached && !cached.data.delayed && !cached.data.estimated && now - cached.ts < 4 * 60 * 60 * 1000;
         if (symbol === '^VIX' && !recentLive) {
             try {
-                const data = await _getVixFromFRED(now);
+                let data = await _getVixFromFRED(now);
+                const adj = await _rejectAfter(_vixyAdjust(data), 5000, 'VIXY').catch(() => null);
+                if (adj) {
+                    // Live estimate (not "delayed"), so the spike monitor can react during the day.
+                    const price = Math.max(data.price, adj.est);
+                    data = { ...data, price, delayed: false, estimated: true, closePrice: data.price,
+                             estimate: adj.est, vixy: adj.vixy, vixyAtClose: adj.vixyBase };
+                    logger.info('[DataProvider] VIX = FRED close moved by VIXY (higher of the two)', {
+                        vix: price, close: data.closePrice, estimate: adj.est, asOf: data.asOf, vixy: adj.vixy, vixyAtClose: adj.vixyBase
+                    });
+                } else {
+                    logger.warn('[DataProvider] No live VIX — using last official close from FRED', { vix: data.price, asOf: data.asOf });
+                }
                 _indexQuoteCache.set(symbol, { data, ts: now });
-                logger.warn('[DataProvider] No live VIX — using last official close from FRED', { vix: data.price, asOf: data.asOf });
                 return data;
             } catch (fredErr) {
                 logger.warn('[DataProvider] FRED VIX close also unavailable', { error: fredErr.message });

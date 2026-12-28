@@ -517,6 +517,7 @@ async function checkExternalServices() {
 async function checkLiveVix(getQuote = (s) => require('./dataProvider').getQuote(s)) {
     try {
         const q = await getQuote('^VIX');
+        // A VIXY-moved estimate (2026-12-28) still reacts during the day, so it isn't the blind spot this warns about.
         if (!q?.delayed) return null;
         return `Live VIX is unavailable. The bot is using the last official close: *${q.price}* (${q.asOf}). A jump in fear during today's session won't be seen until tomorrow.`;
     } catch (_) {
